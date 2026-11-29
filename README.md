@@ -1,6 +1,6 @@
 # PaperMCPackHoster
 
-PaperMCPackHoster is a standalone Paper 26.3 plugin that serves Java resource packs from one HTTP port. After plugins finish starting, it reads the Java ZIPs exported in each enabled plugin's `resource-packs/` folder. It sends them together as a native Java pack stack, preserving the files and metadata in each pack.
+PaperMCPackHoster serves Java resource packs from one HTTP port on Paper 26.3. It discovers exported packs in each enabled plugin's `resource-packs/` folder and sends Java packs as a native pack stack. With Geyser-Spigot on the same server, it also stages discovered Bedrock resource packs for Geyser to send.
 
 ## Setup
 
@@ -12,7 +12,11 @@ Add existing ZIPs or unpacked Java packs with `pack.mcmeta` at their root to `pl
 
 The embedded HTTP listener uses the hostname each Java player connected to by default. With a reverse proxy, set `public-url` to the reachable HTTP or HTTPS base URL and forward its `/packs/` path to the configured port. Set `required: false` to make the pack stack optional.
 
-Discovery covers Java packs exported to the documented folder, including Block Nexus and Custom mcMMO Anvils. It skips the Anvils plugin's generated combined archive to avoid delivering its assets twice. Geyser and Floodgate players receive their Bedrock packs separately.
+Java discovery includes packs exported by Block Nexus and Custom mcMMO Anvils. It skips the Anvils plugin's generated combined archive to avoid delivering its assets twice.
+
+## Bedrock packs
+
+On startup, PaperMCPackHoster gives Geyser-Spigot the Bedrock `.mcpack` and `.zip` archives it discovers in plugin exports and in `plugins/PaperMCPackHoster/packs/`. The host's own folder also accepts unpacked Bedrock packs with `manifest.json` or `pack_manifest.json` at the root. Supply a Bedrock-format pack for each set of assets Bedrock players should receive. Packs with the same manifest UUID as a pack Geyser already loaded, such as Block Nexus's directly installed pack, are skipped. Geyser controls delivery and whether Bedrock players must accept the packs.
 
 ## Upgrading from ServerPackHost
 

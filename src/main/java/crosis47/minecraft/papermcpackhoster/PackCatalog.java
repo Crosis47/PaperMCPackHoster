@@ -40,40 +40,52 @@ final class PackCatalog implements AutoCloseable {
 
     List<HostedPack> discover(Plugin host) throws IOException {
         var packs = new ArrayList<HostedPack>();
+        for (var candidate : sources(host)) {
+            var source = candidate.path();
+            if (candidate.owner().equals("CustomMCMMOAnvils")
+                    && source.getFileName().toString().equalsIgnoreCase("combined-java.zip")) {
+                continue;
+            }
+            boolean javaCandidate = candidate.folder()
+                    ? Files.isRegularFile(source.resolve("pack.mcmeta"), LinkOption.NOFOLLOW_LINKS)
+                    : candidate.hasExtension(".zip");
+            if (javaCandidate) {
+                try {
+                    capture(candidate, packs);
+                } catch (IOException | JsonParseException e) {
+                    logger.log(Level.WARNING, "Could not read Java pack " + source + ".", e);
+                }
+            }
+        }
+        return List.copyOf(packs);
+    }
+
+    static List<PackSource> sources(Plugin host) throws IOException {
+        var sources = new ArrayList<PackSource>();
         var plugins = host.getServer().getPluginManager().getPlugins();
         Arrays.sort(plugins, Comparator.comparing(Plugin::getName, String.CASE_INSENSITIVE_ORDER));
         for (var plugin : plugins) {
             if (plugin != host && plugin.isEnabled()) {
                 var exports = plugin.getDataFolder().toPath().resolve("resource-packs");
-                collect(plugin.getName(), exports, false, packs);
+                collect(plugin.getName(), exports, false, sources, host.getLogger());
             }
         }
         var userPacks = host.getDataFolder().toPath().resolve("packs");
         Files.createDirectories(userPacks);
-        collect(host.getName(), userPacks, true, packs);
-        return List.copyOf(packs);
+        collect(host.getName(), userPacks, true, sources, host.getLogger());
+        return sources;
     }
 
-    private void collect(String owner, Path directory, boolean allowFolders, List<HostedPack> packs) {
+    private static void collect(String owner, Path directory, boolean localPack, List<PackSource> sources,
+                                Logger logger) {
         if (!Files.isDirectory(directory)) {
             return;
         }
         try (var candidates = Files.list(directory)) {
             for (var source : candidates.sorted().toList()) {
-                var filename = source.getFileName().toString();
-                if (owner.equals("CustomMCMMOAnvils") && filename.equalsIgnoreCase("combined-java.zip")) {
-                    continue;
-                }
-                boolean folder = allowFolders && Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS)
-                        && Files.isRegularFile(source.resolve("pack.mcmeta"), LinkOption.NOFOLLOW_LINKS);
-                boolean zip = filename.toLowerCase(Locale.ROOT).endsWith(".zip")
-                        && Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS);
-                if (folder || zip) {
-                    try {
-                        capture(owner, source, folder, allowFolders, packs);
-                    } catch (IOException | JsonParseException e) {
-                        logger.log(Level.WARNING, "Could not read Java pack " + source + ".", e);
-                    }
+                boolean folder = Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS);
+                if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) || (localPack && folder)) {
+                    sources.add(new PackSource(owner, source, localPack, folder));
                 }
             }
         } catch (IOException e) {
@@ -81,18 +93,18 @@ final class PackCatalog implements AutoCloseable {
         }
     }
 
-    private void capture(String owner, Path source, boolean folder, boolean localPack,
-                         List<HostedPack> packs) throws IOException {
+    private void capture(PackSource candidate, List<HostedPack> packs) throws IOException {
+        var source = candidate.path();
         var fingerprint = sha1();
         // Keep pack IDs stable across the host plugin rename.
         var namespace = PaperMCPackHoster.LEGACY_NAME;
-        var key = namespace + ":" + (localPack ? namespace : owner) + "/" + source.getFileName();
+        var key = namespace + ":" + (candidate.localPack() ? namespace : candidate.owner()) + "/" + source.getFileName();
         var id = UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
         var snapshot = Files.createTempFile(snapshots, "pack-", ".zip");
         boolean captured = false;
         try {
             try (var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
-                if (folder) {
+                if (candidate.folder()) {
                     zipFolder(source, output);
                 } else {
                     Files.copy(source, output);
@@ -104,7 +116,7 @@ final class PackCatalog implements AutoCloseable {
             var hash = HexFormat.of().formatHex(fingerprint.digest());
             packs.add(new HostedPack(id, hash, source.toAbsolutePath().normalize(), snapshot, Files.size(snapshot)));
             captured = true;
-            logger.info("Discovered " + owner + "/" + source.getFileName() + ".");
+            logger.info("Discovered " + candidate.label() + ".");
         } finally {
             if (!captured) {
                 Files.deleteIfExists(snapshot);
@@ -128,7 +140,7 @@ final class PackCatalog implements AutoCloseable {
         }
     }
 
-    private static void zipFolder(Path root, OutputStream destination) throws IOException {
+    static void zipFolder(Path root, OutputStream destination) throws IOException {
         try (var output = new ZipOutputStream(destination); var files = Files.walk(root)) {
             for (var file : files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).sorted().toList()) {
                 var name = root.relativize(file).toString().replace(root.getFileSystem().getSeparator(), "/");
@@ -151,6 +163,10 @@ final class PackCatalog implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        deleteSnapshots(snapshots);
+    }
+
+    static void deleteSnapshots(Path snapshots) throws IOException {
         List<Path> files;
         try (var entries = Files.list(snapshots)) {
             files = entries.toList();
@@ -159,6 +175,16 @@ final class PackCatalog implements AutoCloseable {
             Files.deleteIfExists(file);
         }
         Files.deleteIfExists(snapshots);
+    }
+
+    record PackSource(String owner, Path path, boolean localPack, boolean folder) {
+        boolean hasExtension(String extension) {
+            return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(extension);
+        }
+
+        String label() {
+            return owner + "/" + path.getFileName();
+        }
     }
 
     record HostedPack(UUID id, String sha1, Path source, Path snapshot, long length) {

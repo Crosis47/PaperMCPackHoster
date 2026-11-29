@@ -31,6 +31,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     static final String LEGACY_NAME = "ServerPackHost";
     private PackCatalog catalog;
+    private GeyserPackStager geyserPacks;
     private HttpServer http;
     private ExecutorService requests;
     private List<PackCatalog.HostedPack> packs = List.of();
@@ -51,6 +52,14 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         }
         saveDefaultConfig();
         getServer().getPluginManager().registerEvents(this, this);
+        var geyser = getServer().getPluginManager().getPlugin("Geyser-Spigot");
+        if (geyser != null && geyser.isEnabled()) {
+            try {
+                geyserPacks = new GeyserPackStager(this);
+            } catch (RuntimeException | LinkageError e) {
+                getLogger().log(Level.WARNING, "Could not enable Geyser resource pack staging.", e);
+            }
+        }
     }
 
     private void copyLegacyData() throws IOException {
@@ -217,6 +226,14 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         stopHosting();
+        if (geyserPacks != null) {
+            try {
+                geyserPacks.close();
+            } catch (IOException | RuntimeException e) {
+                getLogger().log(Level.WARNING, "Could not clean up Geyser resource pack staging.", e);
+            }
+            geyserPacks = null;
+        }
     }
 
     private void stopHosting() {
