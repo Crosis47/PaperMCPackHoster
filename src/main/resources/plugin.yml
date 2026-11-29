@@ -1,0 +1,5 @@
+name: PaperMCPackHoster
+version: '${project.version}'
+main: crosis47.minecraft.papermcpackhoster.PaperMCPackHoster
+api-version: '26.3'
+softdepend: [Geyser-Spigot, floodgate]

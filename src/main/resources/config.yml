@@ -1,0 +1,8 @@
+# One HTTP port for all Java packs.
+port: 31651
+# Blank uses the Minecraft server's bind address.
+bind-address: ''
+# Blank uses the hostname Java players join through and the port above.
+# Set an HTTPS base URL when putting the pack host behind a reverse proxy.
+public-url: ''
+required: true
