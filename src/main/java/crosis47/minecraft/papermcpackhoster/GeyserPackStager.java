@@ -9,11 +9,12 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.zip.ZipFile;
 import org.bukkit.plugin.Plugin;
-import org.geysermc.event.PostOrder;
 import org.geysermc.geyser.api.GeyserApi;
+import org.geysermc.geyser.api.event.EventBus;
 import org.geysermc.geyser.api.event.EventRegistrar;
 import org.geysermc.geyser.api.event.lifecycle.GeyserDefineResourcePacksEvent;
 import org.geysermc.geyser.api.pack.PackCodec;
@@ -26,11 +27,17 @@ final class GeyserPackStager implements AutoCloseable {
     private Path snapshots;
     private List<StagedPack> packs;
 
-    GeyserPackStager(Plugin host) {
+    GeyserPackStager(Plugin host) throws ReflectiveOperationException {
         this.host = host;
         geyser = GeyserApi.api();
         registrar = EventRegistrar.of(host);
-        geyser.eventBus().subscribe(registrar, GeyserDefineResourcePacksEvent.class, this::register, PostOrder.LATE);
+        // Floodgate also bundles the event library. Resolve the subscription signature through Geyser's API.
+        var eventBus = EventBus.class;
+        var postOrder = eventBus.getClassLoader().loadClass("org.geysermc.event.PostOrder");
+        var late = postOrder.getField("LATE").get(null);
+        Consumer<GeyserDefineResourcePacksEvent> handler = this::register;
+        eventBus.getMethod("subscribe", Object.class, Class.class, Consumer.class, postOrder)
+                .invoke(geyser.eventBus(), registrar, GeyserDefineResourcePacksEvent.class, handler, late);
     }
 
     private synchronized void register(GeyserDefineResourcePacksEvent event) {

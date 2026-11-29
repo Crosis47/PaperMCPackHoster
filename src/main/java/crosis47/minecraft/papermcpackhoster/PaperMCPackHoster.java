@@ -56,7 +56,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         if (geyser != null && geyser.isEnabled()) {
             try {
                 geyserPacks = new GeyserPackStager(this);
-            } catch (RuntimeException | LinkageError e) {
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
                 getLogger().log(Level.WARNING, "Could not enable Geyser resource pack staging.", e);
             }
         }
