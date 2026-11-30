@@ -4,8 +4,9 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -18,18 +19,24 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
+import org.bukkit.packs.ResourcePack;
 import org.bukkit.plugin.Plugin;
 
 final class PackCatalog implements AutoCloseable {
     private static final LocalDateTime PACK_ENTRY_TIME = LocalDateTime.of(2000, 1, 1, 0, 0);
+    private static final long MAX_DOWNLOAD_BYTES = 250L * 1024 * 1024;
+    private static final int MAX_METADATA_BYTES = 1024 * 1024;
     private final Path snapshots;
     private final Logger logger;
 
@@ -60,6 +67,116 @@ final class PackCatalog implements AutoCloseable {
         return List.copyOf(packs);
     }
 
+    Map<URI, HostedPack> importPacks(List<HostedPack> local, ResourcePack serverPack, List<String> configuredUrls) {
+        var urls = new LinkedHashMap<URI, String>();
+        if (serverPack != null) {
+            var url = packUrl(serverPack.getUrl());
+            if (url != null) {
+                var hash = serverPack.getHash();
+                urls.put(url, hash == null ? "" : hash.toLowerCase(Locale.ROOT));
+            }
+        }
+        for (var configuredUrl : configuredUrls) {
+            var url = packUrl(configuredUrl);
+            if (url == null) {
+                logger.warning("Ignoring a remote-packs entry without a valid HTTP(S) URL.");
+            } else {
+                urls.putIfAbsent(url, "");
+            }
+        }
+
+        var byHash = new LinkedHashMap<String, HostedPack>();
+        local.forEach(pack -> byHash.put(pack.sha1(), pack));
+        var imports = new LinkedHashMap<URI, HostedPack>();
+        for (var entry : urls.entrySet()) {
+            var url = entry.getKey();
+            var hash = entry.getValue();
+            try {
+                var pack = byHash.get(hash);
+                if (pack == null) {
+                    var downloaded = download(url, hash);
+                    pack = byHash.putIfAbsent(downloaded.sha1(), downloaded);
+                    if (pack == null) {
+                        pack = downloaded;
+                    } else {
+                        Files.deleteIfExists(downloaded.snapshot());
+                    }
+                }
+                imports.put(url, pack);
+                logger.info("Mirroring Java pack from " + url.getHost() + ".");
+            } catch (IOException | RuntimeException e) {
+                logger.warning("Could not mirror Java pack from " + url.getHost() + " ("
+                        + e.getClass().getSimpleName() + "). Its offers will use the original URL.");
+            }
+        }
+        return Map.copyOf(imports);
+    }
+
+    static URI packUrl(String value) {
+        try {
+            var uri = URI.create(value.strip());
+            if (("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                    && uri.getHost() != null && uri.getRawUserInfo() == null && uri.getRawFragment() == null) {
+                return uri;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Only direct HTTP(S) URLs can identify an imported pack.
+        }
+        return null;
+    }
+
+    private HostedPack download(URI url, String expectedHash) throws IOException {
+        var snapshot = Files.createTempFile(snapshots, "remote-", ".zip");
+        var fingerprint = sha1();
+        boolean captured = false;
+        try {
+            copyDownload(url, snapshot, fingerprint);
+            var hash = HexFormat.of().formatHex(fingerprint.digest());
+            if ((!expectedHash.isEmpty() && !hash.equals(expectedHash)) || !isJavaPack(snapshot)) {
+                throw new IOException("The pack hash or metadata did not match.");
+            }
+            var key = PaperMCPackHoster.LEGACY_NAME + ":url:" + url.toASCIIString();
+            var id = UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+            var pack = new HostedPack(id, hash, null, snapshot, Files.size(snapshot));
+            captured = true;
+            return pack;
+        } finally {
+            if (!captured) {
+                Files.deleteIfExists(snapshot);
+            }
+        }
+    }
+
+    private static void copyDownload(URI url, Path snapshot, MessageDigest fingerprint) throws IOException {
+        var connection = (HttpURLConnection) url.toURL().openConnection();
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(3_000);
+        connection.setReadTimeout(5_000);
+        connection.setRequestProperty("Accept-Encoding", "identity");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        try {
+            if (connection.getResponseCode() != HttpURLConnection.HTTP_OK
+                    || connection.getContentLengthLong() > MAX_DOWNLOAD_BYTES) {
+                throw new IOException("The pack URL did not return an acceptable download.");
+            }
+            try (var input = connection.getInputStream();
+                 var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
+                var buffer = new byte[64 * 1024];
+                long remaining = MAX_DOWNLOAD_BYTES;
+                int count;
+                while ((count = input.read(buffer)) >= 0) {
+                    remaining -= count;
+                    if (remaining < 0 || System.nanoTime() - deadline >= 0) {
+                        throw new IOException("The pack download exceeded its size or time limit.");
+                    }
+                    output.write(buffer, 0, count);
+                }
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     static List<PackSource> sources(Plugin host) throws IOException {
         var sources = new ArrayList<PackSource>();
         var plugins = host.getServer().getPluginManager().getPlugins();
@@ -84,7 +201,7 @@ final class PackCatalog implements AutoCloseable {
         try (var candidates = Files.list(directory)) {
             for (var source : candidates.sorted().toList()) {
                 boolean folder = Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS);
-                if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) || (localPack && folder)) {
+                if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) || folder) {
                     sources.add(new PackSource(owner, source, localPack, folder));
                 }
             }
@@ -130,8 +247,10 @@ final class PackCatalog implements AutoCloseable {
             if (metadata == null || metadata.isDirectory()) {
                 return false;
             }
-            try (var reader = new InputStreamReader(zip.getInputStream(metadata), StandardCharsets.UTF_8)) {
-                if (!(JsonParser.parseReader(reader) instanceof JsonObject root)
+            try (var input = zip.getInputStream(metadata)) {
+                var content = input.readNBytes(MAX_METADATA_BYTES + 1);
+                if (content.length > MAX_METADATA_BYTES
+                        || !(JsonParser.parseString(new String(content, StandardCharsets.UTF_8)) instanceof JsonObject root)
                         || !(root.get("pack") instanceof JsonObject)) {
                     throw new IOException("pack.mcmeta has no pack section.");
                 }

@@ -9,7 +9,9 @@ import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -17,6 +19,7 @@ import java.util.concurrent.Executors;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import net.kyori.adventure.resource.ResourcePackInfo;
 import net.kyori.adventure.resource.ResourcePackRequest;
 import net.kyori.adventure.text.Component;
@@ -32,9 +35,11 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     static final String LEGACY_NAME = "ServerPackHost";
     private PackCatalog catalog;
     private GeyserPackStager geyserPacks;
+    private PackOfferInterceptor packOffers;
     private HttpServer http;
     private ExecutorService requests;
     private List<PackCatalog.HostedPack> packs = List.of();
+    private List<PackCatalog.HostedPack> packStack = List.of();
     private URI publicUrl;
     private String downloadPrefix;
     private int port;
@@ -133,8 +138,14 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
 
         catalog = new PackCatalog(getLogger());
         packs = catalog.discover(this);
-        if (packs.isEmpty()) {
-            getLogger().info("No exported Java resource packs found.");
+        var byHash = new LinkedHashMap<String, PackCatalog.HostedPack>();
+        for (var pack : packs) {
+            byHash.putLast(pack.sha1(), pack);
+        }
+        packStack = List.copyOf(byHash.values());
+        var imports = catalog.importPacks(packStack, getServer().getServerResourcePack(), config.getStringList("remote-packs"));
+        if (packs.isEmpty() && imports.isEmpty()) {
+            getLogger().info("No Java resource packs found.");
             stopHosting();
             return;
         }
@@ -144,14 +155,21 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             address = getServer().getIp();
         }
         var bind = address.isEmpty() ? new InetSocketAddress(port) : new InetSocketAddress(address, port);
-        var routes = packs.stream().collect(Collectors.toUnmodifiableMap(
+        var routes = Stream.concat(packs.stream(), imports.values().stream()).distinct().collect(Collectors.toUnmodifiableMap(
                 pack -> downloadPrefix + pack.downloadPath(), Function.identity()));
         http = HttpServer.create(bind, 0);
         requests = Executors.newVirtualThreadPerTaskExecutor();
         http.setExecutor(requests);
         http.createContext(downloadPrefix, exchange -> serve(exchange, routes));
         http.start();
-        getLogger().info("Serving " + packs.size() + " Java resource pack(s) over HTTP on TCP port " + port + ".");
+        getLogger().info("Serving " + routes.size() + " Java resource pack(s) over HTTP on TCP port " + port + ".");
+        try {
+            var hosted = new ArrayList<>(packStack);
+            hosted.addAll(imports.values());
+            packOffers = new PackOfferInterceptor(this, hosted, imports, this::hostedUrl);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            getLogger().log(Level.WARNING, "Could not intercept Java resource pack offers. The pack host is still running.", e);
+        }
     }
 
     /**
@@ -160,7 +178,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
      */
     public boolean isHostingPack(Path source) {
         var path = source.toAbsolutePath().normalize();
-        return http != null && packs.stream().anyMatch(pack -> pack.source().equals(path));
+        return http != null && packs.stream().anyMatch(pack -> path.equals(pack.source()));
     }
 
     @EventHandler
@@ -170,10 +188,10 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     }
 
     private void offerPacks(Player player) {
-        if (packs.isEmpty() || !player.isOnline() || BedrockPlayerDetector.isBedrockPlayer(player)) {
+        if (packStack.isEmpty() || !player.isOnline() || BedrockPlayerDetector.isBedrockPlayer(player)) {
             return;
         }
-        var base = baseUrl(player);
+        var base = baseUrl(player.getConnection().getVirtualHost());
         if (base == null) {
             if (!warnedMissingHost) {
                 warnedMissingHost = true;
@@ -181,7 +199,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             }
             return;
         }
-        var infos = packs.stream().map(pack -> ResourcePackInfo.resourcePackInfo(
+        var infos = packStack.stream().map(pack -> ResourcePackInfo.resourcePackInfo(
                 pack.id(), downloadUrl(base, downloadPrefix + pack.downloadPath()), pack.sha1())).toList();
         player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
                 .packs(infos).replace(false).required(required)
@@ -200,11 +218,15 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         }
     }
 
-    private URI baseUrl(Player player) {
+    private URI hostedUrl(InetSocketAddress host, PackCatalog.HostedPack pack) {
+        var base = baseUrl(host);
+        return base == null ? null : downloadUrl(base, downloadPrefix + pack.downloadPath());
+    }
+
+    private URI baseUrl(InetSocketAddress host) {
         if (publicUrl != null) {
             return publicUrl;
         }
-        var host = player.getConnection().getVirtualHost();
         if (host == null) {
             return null;
         }
@@ -237,7 +259,12 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     }
 
     private void stopHosting() {
+        if (packOffers != null) {
+            packOffers.close();
+            packOffers = null;
+        }
         packs = List.of();
+        packStack = List.of();
         if (http != null) {
             http.stop(0);
             http = null;

@@ -2,6 +2,7 @@ package crosis47.minecraft.papermcpackhoster;
 
 import java.util.List;
 import java.util.UUID;
+import org.bukkit.Server;
 import org.bukkit.entity.Player;
 
 final class BedrockPlayerDetector {
@@ -14,7 +15,11 @@ final class BedrockPlayerDetector {
     }
 
     static boolean isBedrockPlayer(Player player) {
-        var plugins = player.getServer().getPluginManager();
+        return isBedrockPlayer(player.getServer(), player.getUniqueId());
+    }
+
+    static boolean isBedrockPlayer(Server server, UUID playerId) {
+        var plugins = server.getPluginManager();
         for (var provider : PROVIDERS) {
             var plugin = plugins.getPlugin(provider.pluginName());
             if (plugin == null || !plugin.isEnabled()) {
@@ -24,7 +29,7 @@ final class BedrockPlayerDetector {
                 var api = plugin.getClass().getClassLoader().loadClass(provider.apiClass());
                 var instance = api.getMethod(provider.accessor()).invoke(null);
                 if (instance != null && Boolean.TRUE.equals(
-                        api.getMethod(provider.predicate(), UUID.class).invoke(instance, player.getUniqueId()))) {
+                        api.getMethod(provider.predicate(), UUID.class).invoke(instance, playerId))) {
                     return true;
                 }
             } catch (ReflectiveOperationException | LinkageError ignored) {

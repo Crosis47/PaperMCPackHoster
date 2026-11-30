@@ -6,3 +6,6 @@ bind-address: ''
 # Set an HTTPS base URL when putting the pack host behind a reverse proxy.
 public-url: ''
 required: true
+# Exact direct HTTP(S) URLs for Java packs that other plugins offer without exporting a ZIP.
+# The resource-pack URL in server.properties is already included.
+remote-packs: []
