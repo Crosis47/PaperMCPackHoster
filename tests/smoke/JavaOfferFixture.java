@@ -3,6 +3,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -55,8 +57,44 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
     public void onJoin(PlayerJoinEvent event) {
         // Join offers run before the host's scheduled send. The probe withholds a result for this push.
         if (hash != null) {
-            channel(event.getPlayer()).writeAndFlush(push(OPENING, false, "join", hash));
+            var player = event.getPlayer();
+            switch (player.getName()) {
+                case "JoinOwner", "JoinRemoved", "JoinWrapped" -> getServer().getScheduler().runTask(this, () -> {
+                    if (player.getName().equals("JoinWrapped")) {
+                        wrapChannel(player);
+                    }
+                    callbackStatus = null;
+                    player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
+                            .packs(ResourcePackInfo.resourcePackInfo(OPENING, URI.create(ORIGIN), hash))
+                            .required(false).replace(false)
+                            .prompt(net.kyori.adventure.text.Component.text("join owner"))
+                            .callback((id, status, audience) -> callbackStatus = status).build());
+                    if (player.getName().equals("JoinRemoved")) {
+                        player.removeResourcePacks(OPENING);
+                    }
+                });
+                default -> channel(player).writeAndFlush(push(OPENING, false, "join", "f".repeat(40)));
+            }
         }
+    }
+
+    private static void wrapChannel(Player player) {
+        var connection = ((CraftPlayer) player).getHandle().connection.connection;
+        var delegate = connection.channel;
+        connection.channel = (Channel) Proxy.newProxyInstance(Channel.class.getClassLoader(), new Class<?>[]{Channel.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("equals")) {
+                        return proxy == args[0];
+                    }
+                    if (method.getName().equals("hashCode")) {
+                        return System.identityHashCode(proxy);
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 
     private void request(String channel, Player player, byte[] data) {
@@ -70,6 +108,11 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
         }
         if (operation.equals("status")) {
             mark(player, String.valueOf(callbackStatus));
+            return;
+        }
+        if (operation.equals("pop-id")) {
+            player.removeResourcePacks(UUID.fromString(command[2]));
+            getServer().getScheduler().runTask(this, () -> mark(player, "ok"));
             return;
         }
         var id = new UUID(0, Long.parseLong(command[2]));

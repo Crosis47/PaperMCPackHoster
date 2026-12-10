@@ -191,6 +191,7 @@ def import_origin():
 class MirrorOrigin(ThreadingHTTPServer):
     def __init__(self):
         self.data = java_pack("Controlled Java mirror")
+        self.on_demand_data = java_pack("On-demand only")
         self.hits = Counter()
         self.started = {}
         self.closed = {}
@@ -199,6 +200,7 @@ class MirrorOrigin(ThreadingHTTPServer):
         class Origin(BaseHTTPRequestHandler):
             def do_GET(handler):
                 path = urlsplit(handler.path).path
+                data = self.on_demand_data if path == "/on-demand.zip" else self.data
                 self.hits[path] += 1
                 self.started.setdefault(path, time.monotonic())
                 if path == "/redirect.zip":
@@ -211,13 +213,13 @@ class MirrorOrigin(ThreadingHTTPServer):
                     return
                 if path != "/headers.zip":
                     handler.send_response(200)
-                    size = 250 * 1024 * 1024 + 1 if path == "/oversize.zip" else len(self.data)
+                    size = 250 * 1024 * 1024 + 1 if path == "/oversize.zip" else len(data)
                     handler.send_header("Content-Length", str(size))
                     handler.end_headers()
                 if path == "/oversize.zip":
                     return
-                if path not in ("/hold.zip", "/body.zip", "/headers.zip"):
-                    handler.wfile.write(self.data)
+                if path not in ("/hold.zip", "/body.zip", "/headers.zip", "/on-demand-slow.zip"):
+                    handler.wfile.write(data)
                     return
                 if path != "/headers.zip":
                     handler.wfile.write(self.data[:1])
@@ -436,12 +438,26 @@ def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, 
     print(f"PASS local readiness ({ready_after:.2f}s after held request), early/original and late/verified offers, "
           f"deduplication, failed/redirect/oversize responses, headers ({header_duration:.2f}s) "
           f"and cumulative body deadline ({duration:.2f}s)", flush=True)
+    on_demand = origin.url("/on-demand.zip")
+    on_demand_identity = identity + on_demand
+    on_demand_route = download_route(http_port, on_demand_identity, origin.on_demand_data)
+    on_demand_hash = hashlib.sha1(origin.on_demand_data).hexdigest()
+    slow = origin.url("/on-demand-slow.zip")
+    probe(hosted, digest, on_demand, on_demand_route, on_demand_hash,
+          on_demand, on_demand_route, on_demand_hash, slow, slow, "")
+    check_http(http_port, "On-demand Java pack", on_demand_identity, origin.on_demand_data)
+    require(origin.hits["/on-demand.zip"] == 1, "on-demand mirror was fetched more than once")
+    eventually(lambda: "/on-demand-slow.zip" in origin.closed, "on-demand body cancellation", timeout=3)
+    require(origin.closed["/on-demand-slow.zip"] - origin.started["/on-demand-slow.zip"] < 4,
+            "on-demand mirror did not release the original offer within its budget")
 
 
-def run(args, bedrock, compression=None, mirrors=None):
+def run(args, bedrock, compression=None, mirrors=None, matching_config=False):
     mode = "Paper + Geyser/Floodgate" if bedrock else "Paper only"
     if mirrors:
         mode += f" ({mirrors})"
+    elif matching_config:
+        mode += " (configuration pack also exported locally)"
     elif compression is not None:
         mode += f" (Java offers, compression threshold {compression})"
     print(f"Running {mode}", flush=True)
@@ -479,6 +495,8 @@ def run(args, bedrock, compression=None, mirrors=None):
             owner = "PackFixture" if bedrock else "ServerPackHost"
             source = "PackFixture/resource-packs" if bedrock else "PaperMCPackHoster/packs"
             local = None if mirrors == "remote-only" else java_pack("Discovered Java pack")
+            if matching_config:
+                local = imported
             if local is not None:
                 put(plugins / source / "java.zip", local)
             upstream_path = "/upstream.zip"
@@ -548,11 +566,17 @@ resource-pack-sha1={config_hash}
                         else:
                             local_url = check_http(http_port, "Discovered Java pack", f"ServerPackHost:{owner}/java.zip",
                                                    local, public_url)
-                            import_url = check_http(http_port, "Imported Java pack", f"ServerPackHost:url:{upstream}",
-                                                    imported, public_url, wait=True)
+                            if matching_config:
+                                eventually(lambda: "Mirroring Java pack from " + LOOPBACK in
+                                           console.read_text(encoding="utf-8", errors="replace"), "configuration mirror")
+                                import_url = local_url
+                            else:
+                                import_url = check_http(http_port, "Imported Java pack", f"ServerPackHost:url:{upstream}",
+                                                        imported, public_url, wait=True)
                         if compression is not None and not mirrors:
+                            probe_mode = "matching-config" if matching_config else ("raw" if compression == -1 else "compressed")
                             run_java_probe(args, root, scratch, java_classpath, str(java_port), local_url, import_url,
-                                           "raw" if compression == -1 else "compressed")
+                                           probe_mode)
                         if bedrock:
                             print("PASS Geyser registry eligibility, UUID precedence and .key", flush=True)
                             # Paperclip also unpacks Gson and Netty from the Mojang server bundle.
@@ -645,6 +669,7 @@ def main():
         if mode == "paper" and args.java_offers:
             for compression in (1, -1):
                 run(args, False, compression)
+            run(args, False, -1, matching_config=True)
             for mirrors in ("readiness", "remote-only"):
                 run(args, False, 1, mirrors)
         else:

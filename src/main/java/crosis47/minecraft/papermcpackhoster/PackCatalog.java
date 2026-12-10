@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -54,19 +56,29 @@ final class PackCatalog implements AutoCloseable {
     private static final long MAX_DOWNLOAD_BYTES = 250L * 1024 * 1024;
     private static final int MAX_METADATA_BYTES = 1024 * 1024;
     private static final int MAX_REMOTE_URLS = 8;
+    private static final int MAX_DEMAND_JOBS = 2;
+    private static final int MAX_DEMAND_MIRRORS = 16;
+    private static final long MAX_DEMAND_BYTES = 64L * 1024 * 1024;
+    static final long DEMAND_TIMEOUT_MS = 2000;
     private static final Duration IMPORT_BUDGET = Duration.ofSeconds(12);
     private static final Duration HEADER_TIMEOUT = Duration.ofSeconds(4);
     private final Path snapshots;
     private final Logger logger;
     private final String prefix;
+    private final boolean onDemand;
+    private final Set<Thread> importers = new HashSet<>();
+    private final Map<MirrorKey, CompletableFuture<Void>> demandJobs = new HashMap<>();
+    private final LinkedHashMap<MirrorKey, Long> recentFailures = new LinkedHashMap<>();
+    private Set<URI> startupUrls = Set.of();
+    private int demandMirrors;
     private volatile HostedIndex index = new HostedIndex(Map.of(), Map.of(), Map.of());
-    private Thread importer;
     private volatile boolean stopping;
     private boolean closeRequested;
 
-    PackCatalog(Logger logger, String prefix) throws IOException {
+    PackCatalog(Logger logger, String prefix, boolean onDemand) throws IOException {
         this.logger = logger;
         this.prefix = prefix;
+        this.onDemand = onDemand;
         snapshots = Files.createTempDirectory("papermc-pack-hoster-");
     }
 
@@ -104,10 +116,6 @@ final class PackCatalog implements AutoCloseable {
         var retained = new HashMap<String, List<Path>>();
         for (var candidate : sources(host)) {
             var source = candidate.path();
-            if (candidate.owner().equals("CustomMCMMOAnvils")
-                    && source.getFileName().toString().equalsIgnoreCase("combined-java.zip")) {
-                continue;
-            }
             try {
                 var content = candidate.content();
                 boolean javaCandidate = candidate.folder()
@@ -150,9 +158,97 @@ final class PackCatalog implements AutoCloseable {
     }
 
     synchronized void startImports(Map<URI, String> urls) {
+        startupUrls = Set.copyOf(urls.keySet());
         if (!stopping && !urls.isEmpty()) {
-            importer = Thread.ofVirtual().name("Java pack mirrors").start(() -> importPacks(urls));
+            startWorker("Java pack mirrors", () -> importPacks(urls));
         }
+    }
+
+    synchronized CompletableFuture<Void> mirrorOnDemand(String originalUrl, String originalHash) {
+        if (!onDemand || stopping || originalUrl.length() > 8192) {
+            return null;
+        }
+        var hash = originalHash.toLowerCase(Locale.ROOT);
+        if ((!hash.isEmpty() && !hash.matches("[0-9a-f]{40}")) || match(originalUrl, hash) != null) {
+            return null;
+        }
+        var url = packUrl(originalUrl);
+        if (url == null || startupUrls.contains(url)) {
+            return null;
+        }
+        var key = new MirrorKey(url, hash);
+        var current = demandJobs.get(key);
+        if (current != null) {
+            return current;
+        }
+        var failure = recentFailures.get(key);
+        if ((failure != null && !expired(failure)) || demandJobs.size() == MAX_DEMAND_JOBS
+                || demandMirrors + demandJobs.size() >= MAX_DEMAND_MIRRORS) {
+            return null;
+        }
+        var done = new CompletableFuture<Void>();
+        demandJobs.put(key, done);
+        startWorker("On-demand Java pack mirror", () -> runDemandMirror(key, done));
+        return done;
+    }
+
+    private void startWorker(String name, Runnable action) {
+        var worker = Thread.ofVirtual().name(name).unstarted(() -> {
+            try {
+                action.run();
+            } finally {
+                finishImports();
+            }
+        });
+        importers.add(worker);
+        worker.start();
+    }
+
+    private void runDemandMirror(MirrorKey key, CompletableFuture<Void> result) {
+        var done = new CountDownLatch(1);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEMAND_TIMEOUT_MS);
+        boolean published = false;
+        try {
+            interruptAtDeadline(done, deadline);
+            var client = mirrorClient();
+            try {
+                published = importPack(client, key.url(), key.hash(), deadline, MAX_DEMAND_BYTES);
+            } finally {
+                client.shutdownNow();
+            }
+        } finally {
+            done.countDown();
+            synchronized (this) {
+                demandJobs.remove(key);
+                if (published) {
+                    demandMirrors++;
+                } else if (!stopping) {
+                    if (recentFailures.size() >= 32) {
+                        recentFailures.pollFirstEntry();
+                    }
+                    recentFailures.put(key, System.nanoTime() + TimeUnit.SECONDS.toNanos(10));
+                }
+            }
+            result.complete(null);
+        }
+    }
+
+    private static HttpClient mirrorClient() {
+        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+    }
+
+    private static void interruptAtDeadline(CountDownLatch done, long deadline) {
+        var worker = Thread.currentThread();
+        Thread.ofVirtual().name("Java pack mirror deadline").start(() -> {
+            try {
+                if (!done.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                    worker.interrupt();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
     }
 
     private void importPacks(Map<URI, String> urls) {
@@ -163,23 +259,14 @@ final class PackCatalog implements AutoCloseable {
             if (worker.isInterrupted()) {
                 return;
             }
-            Thread.ofVirtual().name("Java pack mirror deadline").start(() -> {
-                try {
-                    if (!done.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
-                        worker.interrupt();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-            var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
-                    .followRedirects(HttpClient.Redirect.NEVER).build();
+            interruptAtDeadline(done, deadline);
+            var client = mirrorClient();
             try {
                 for (var entry : urls.entrySet()) {
                     if (worker.isInterrupted() || expired(deadline)) {
                         break;
                     }
-                    importPack(client, entry.getKey(), entry.getValue(), deadline);
+                    importPack(client, entry.getKey(), entry.getValue(), deadline, MAX_DOWNLOAD_BYTES);
                 }
             } finally {
                 client.shutdownNow();
@@ -191,16 +278,15 @@ final class PackCatalog implements AutoCloseable {
             logger.warning("Could not run Java mirror initialization (" + e.getClass().getSimpleName() + ").");
         } finally {
             done.countDown();
-            finishImports();
         }
     }
 
-    private void importPack(HttpClient client, URI url, String hash, long deadline) {
+    private boolean importPack(HttpClient client, URI url, String hash, long deadline, long maxBytes) {
         HostedPack downloaded = null;
         try {
             var pack = index.hashes().get(hash);
             if (pack == null) {
-                downloaded = download(client, url, hash, deadline);
+                downloaded = download(client, url, hash, deadline, maxBytes);
                 pack = index.hashes().getOrDefault(downloaded.sha1(), downloaded);
                 if (pack != downloaded && Files.mismatch(pack.snapshot(), downloaded.snapshot()) != -1) {
                     throw new IOException("A hosted archive with the same SHA-1 contains different bytes.");
@@ -211,6 +297,7 @@ final class PackCatalog implements AutoCloseable {
                     downloaded = null; // The listener now owns this snapshot until shutdown.
                 }
                 logger.info("Mirroring Java pack from " + url.getHost() + ".");
+                return true;
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -228,24 +315,24 @@ final class PackCatalog implements AutoCloseable {
                 }
             }
         }
+        return false;
     }
 
-    private boolean publishMirror(URI url, HostedPack pack, long deadline) {
+    private synchronized boolean publishMirror(URI url, HostedPack pack, long deadline) {
         var current = index;
+        var canonical = current.hashes().get(pack.sha1());
+        if (stopping || Thread.currentThread().isInterrupted() || expired(deadline)
+                || (canonical != null && canonical != pack)) {
+            return false;
+        }
         var routes = new LinkedHashMap<>(current.routes());
         routes.put(prefix + pack.downloadPath(), pack);
         var hashes = new LinkedHashMap<>(current.hashes());
         hashes.put(pack.sha1(), pack);
         var urls = new LinkedHashMap<>(current.urls());
         urls.put(url, pack);
-        var next = new HostedIndex(Map.copyOf(routes), Map.copyOf(hashes), Map.copyOf(urls));
-        synchronized (this) {
-            if (stopping || Thread.currentThread().isInterrupted() || expired(deadline)) {
-                return false;
-            }
-            index = next;
-            return true;
-        }
+        index = new HostedIndex(Map.copyOf(routes), Map.copyOf(hashes), Map.copyOf(urls));
+        return true;
     }
 
     private static boolean expired(long deadline) {
@@ -265,13 +352,13 @@ final class PackCatalog implements AutoCloseable {
         return null;
     }
 
-    private HostedPack download(HttpClient client, URI url, String expectedHash, long deadline)
+    private HostedPack download(HttpClient client, URI url, String expectedHash, long deadline, long maxBytes)
             throws IOException, InterruptedException {
         var snapshot = Files.createTempFile(snapshots, "remote-", ".zip");
         var fingerprint = sha1();
         boolean captured = false;
         try {
-            copyDownload(client, url, snapshot, fingerprint, deadline);
+            copyDownload(client, url, snapshot, fingerprint, deadline, maxBytes);
             var hash = HexFormat.of().formatHex(fingerprint.digest());
             if ((!expectedHash.isEmpty() && !hash.equals(expectedHash)) || !isJavaPack(snapshot)) {
                 throw new IOException("The pack hash or metadata did not match.");
@@ -289,7 +376,7 @@ final class PackCatalog implements AutoCloseable {
     }
 
     private static void copyDownload(HttpClient client, URI url, Path snapshot, MessageDigest fingerprint,
-                                     long deadline) throws IOException, InterruptedException {
+                                     long deadline, long maxBytes) throws IOException, InterruptedException {
         long started = System.nanoTime();
         long timeout = Math.min(HEADER_TIMEOUT.toNanos(), deadline - started);
         if (timeout <= 0) {
@@ -322,12 +409,12 @@ final class PackCatalog implements AutoCloseable {
         // Java 25's streaming body closes its subscription when a blocked read is interrupted.
         try (var input = response.body()) {
             if (response.statusCode() != 200
-                    || response.headers().firstValueAsLong("Content-Length").orElse(-1) > MAX_DOWNLOAD_BYTES) {
+                    || response.headers().firstValueAsLong("Content-Length").orElse(-1) > maxBytes) {
                 throw new IOException("The pack URL did not return an acceptable download.");
             }
             try (var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
                 var buffer = new byte[64 * 1024];
-                long remaining = MAX_DOWNLOAD_BYTES;
+                long remaining = maxBytes;
                 int count;
                 while ((count = input.read(buffer)) >= 0) {
                     remaining -= count;
@@ -574,23 +661,30 @@ final class PackCatalog implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        Thread worker;
+        List<Thread> workers;
         synchronized (this) {
             if (closeRequested) {
                 return;
             }
             closeRequested = true;
             cancelImports();
-            worker = importer;
+            workers = List.copyOf(importers);
         }
-        if (worker == null) {
+        if (workers.isEmpty()) {
             deleteSnapshots(snapshots);
             return;
         }
         // HTTP has stopped. Give a cancelled importer time to remove the files before server exit.
         // If it is still unwinding a disk operation, it retains ownership of cleanup.
         try {
-            worker.join(Duration.ofSeconds(1));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+            for (var worker : workers) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    break;
+                }
+                worker.join(Duration.ofNanos(remaining));
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -599,16 +693,14 @@ final class PackCatalog implements AutoCloseable {
     synchronized void cancelImports() {
         if (!stopping) {
             stopping = true;
-            if (importer != null) {
-                importer.interrupt();
-            }
+            importers.forEach(Thread::interrupt);
         }
     }
 
     private void finishImports() {
         synchronized (this) {
-            importer = null;
-            if (!closeRequested) {
+            importers.remove(Thread.currentThread());
+            if (!closeRequested || !importers.isEmpty()) {
                 return;
             }
         }
@@ -685,5 +777,8 @@ final class PackCatalog implements AutoCloseable {
 
     private record HostedIndex(Map<String, HostedPack> routes, Map<String, HostedPack> hashes,
                                Map<URI, HostedPack> urls) {
+    }
+
+    private record MirrorKey(URI url, String hash) {
     }
 }

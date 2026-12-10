@@ -12,3 +12,7 @@ required: true
 # The server.properties pack goes first. At most 8 distinct URLs share a 12-second background budget.
 # Local packs are ready after discovery. Unresolved remote offers keep their original URLs.
 remote-packs: []
+# Attempt to mirror previously unseen direct HTTP(S) URLs sent by server plugins.
+mirror-on-demand: true
+# Log join coverage and offer IDs when diagnosing duplicate Java packs.
+debug-pack-offers: false

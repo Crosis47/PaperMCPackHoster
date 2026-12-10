@@ -7,7 +7,7 @@ PaperMCPackHoster serves Java resource packs from one HTTP port on Paper 26.3. I
 1. Put the PaperMCPackHoster JAR in the Paper server's `plugins` folder.
 2. Restart the server and make **TCP 31651** reachable to Java players. Change the port in `plugins/PaperMCPackHoster/config.yml` if needed.
 
-Plugin exports and `plugins/PaperMCPackHoster/packs/` both accept Java ZIPs and unpacked packs with `pack.mcmeta` at their root. The host takes a fresh snapshot on each startup. Its stack orders plugin packs by plugin name and then filename, with packs from the host's own folder last. Identical ZIPs in that stack keep their highest-priority position.
+Plugin exports and `plugins/PaperMCPackHoster/packs/` both accept Java ZIPs and unpacked packs with `pack.mcmeta` at their root. The host takes a fresh snapshot on each startup. Its stack orders plugin packs by plugin name and then filename, with packs from the host's own folder last. Identical ZIPs in that stack keep their highest-priority position. Keep only the packs you intend to publish in these folders, including any generated archives.
 
 Each plugin's resolved data directory is the boundary for automatic discovery. To relocate packs, relocate the data directory and keep `resource-packs/` or `packs/` as a regular directory inside it. Discovery requires a regular pack directory and skips symbolic links, filesystem redirects such as junctions, and special files among its contents. The same rules apply to legacy pack imports and neighboring Bedrock `.key` files. Ordinary files, including hard links, are treated as publishable content. An unpacked pack publishes every regular file included in its snapshot. An accepted archive is served byte for byte. Keep private files outside pack folders and archives, and keep the source tree stable during startup.
 
@@ -23,9 +23,9 @@ By default, Java 25's listener sets limits on header size and idle time and leav
 
 ### How Java interception works
 
-Block Nexus and Custom mcMMO Anvils can keep their Java delivery enabled. When an outgoing offer's SHA-1 matches a hosted ZIP, PaperMCPackHoster serves those exact bytes from its own URL and preserves the offer's pack ID, prompt, and required flag. Distinct IDs can share a download URL and remain independently removable. On native connections, the host skips an identical optional, promptless repeat after the client confirms it loaded, while the same offer is still the latest stack change. Offers with Adventure callbacks and the `server.properties` offer keep their own responses.
+Plugins can keep their Java delivery enabled. When an outgoing offer's SHA-1 matches a hosted ZIP, PaperMCPackHoster replaces the URL with its own and serves the exact bytes. During the join tick and the following tick, the host applies its required policy to the first eligible matching offer and uses that offer for the join stack. It sends its own offers for the remaining packs. A late offer that matches a host fallback can share the packet already sent to the client. The host relays the client's actual statuses to the producer's pack ID and keeps the shared pack until its last owner removes it. Independent producer offers retain their IDs, prompts and callbacks. The `server.properties` offer keeps its own required flag and login responses. On native connections, the host skips an identical optional, promptless repeat after the client confirms it loaded, while the same offer is still the latest stack change.
 
-The host handles Paper's play and configuration offers, including bundles and already encoded Java resource-pack packets on native 26.3 connections. On translated connections it handles Paper's native packet objects before translation. A proxy such as Velocity can also originate packs on its own connection to the client. Those offers need to be managed on the proxy.
+The host handles Paper's play and configuration offers, including bundles and already encoded Java resource-pack packets on native 26.3 connections. A matching configuration pack that the client confirms it loaded also satisfies the join stack. On translated connections the host handles Paper's native packet objects before translation. A proxy can also originate packs on its own connection to the client. Those offers need to be managed on the proxy.
 
 ### URL-only Java packs
 
@@ -40,11 +40,13 @@ The listener is ready after local discovery and binding. Startup waits zero seco
 
 An offer becomes eligible for rewriting as soon as its verified ZIP route is published. For an offer without a hash, the host matches the configured URL and supplies the ZIP's SHA-1. An offer with a hash must match the hosted bytes. Unresolved offers, including offers sent before an import completes and offers for failed or skipped imports, keep their original URLs and continue through the sender's usual pack-status flow. The host preserves the sender's audience and timing and does not resend an earlier offer when a mirror becomes ready. URLs are fetched again on restart and should serve the same bytes to every recipient.
 
-Java discovery skips the Anvils plugin's generated `combined-java.zip` to avoid stacking it over the individual exports.
+### On-demand mirrors
+
+By default, an unfamiliar direct HTTP(S) offer during Java play can wait up to two seconds for the host to fetch and validate its ZIP. The host tries at most two URLs at a time, caches up to sixteen successfully mirrored offers per startup and caps each on-demand download at 64 MiB. Identical in-progress requests share a fetch. The original URL is used when the mirror is unavailable, fails validation, or exceeds the budget. Downloads use the server's network access and follow the URLs supplied by installed plugins without following redirects. Set `mirror-on-demand: false` to use startup imports only. For a large archive, add its direct URL to `remote-packs` or export the ZIP in a discovery folder.
 
 ## Bedrock packs
 
-On startup, PaperMCPackHoster gives Geyser-Spigot the Bedrock `.mcpack` and `.zip` archives it discovers in plugin exports and in `plugins/PaperMCPackHoster/packs/`. Both locations also accept unpacked Bedrock packs with `manifest.json` or `pack_manifest.json` at the root. Supply a Bedrock-format pack for each set of assets Bedrock players should receive. Packs with the same manifest UUID as a pack Geyser already loaded, such as Block Nexus's directly installed pack, are skipped. Geyser controls delivery and whether Bedrock players must accept the packs, including its own folder and global or per-session packs registered by extensions.
+On startup, PaperMCPackHoster gives Geyser-Spigot the Bedrock `.mcpack` and `.zip` archives it discovers in plugin exports and in `plugins/PaperMCPackHoster/packs/`. Both locations also accept unpacked Bedrock packs with `manifest.json` or `pack_manifest.json` at the root. Supply a Bedrock-format pack for each set of assets Bedrock players should receive. When a discovered pack shares a manifest UUID with a pack already registered in Geyser, the existing registration takes precedence. Geyser controls delivery and whether Bedrock players must accept the packs, including its own folder and global or per-session packs registered by extensions.
 
 ## Upgrading from ServerPackHost
 

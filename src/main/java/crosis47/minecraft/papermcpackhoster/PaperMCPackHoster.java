@@ -6,8 +6,13 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.logging.Level;
 import net.kyori.adventure.resource.ResourcePackInfo;
 import net.kyori.adventure.resource.ResourcePackRequest;
@@ -17,6 +22,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -28,6 +34,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     private PackHttpServer http;
     private List<PackCatalog.HostedPack> packs = List.of();
     private List<PackCatalog.HostedPack> packStack = List.of();
+    private final Map<Player, Set<UUID>> joinOffers = new HashMap<>();
     private PackDownloadUrls downloadUrls;
     private boolean required;
     private boolean warnedMissingHost;
@@ -116,7 +123,8 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         downloadUrls = new PackDownloadUrls(port, config.getString("public-url", ""));
 
         var prefix = downloadUrls.prefix();
-        catalog = new PackCatalog(getLogger(), prefix);
+        boolean onDemand = config.getBoolean("mirror-on-demand", true);
+        catalog = new PackCatalog(getLogger(), prefix, onDemand);
         packs = catalog.discover(this);
         var byHash = new LinkedHashMap<String, PackCatalog.HostedPack>();
         for (var pack : packs) {
@@ -126,7 +134,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         var serverPack = getServer().getServerResourcePack();
         var imports = catalog.remoteUrls(serverPack == null ? null : serverPack.getUrl(),
                 serverPack == null ? null : serverPack.getHash(), config.getStringList("remote-packs"));
-        if (packs.isEmpty() && imports.isEmpty()) {
+        if (packs.isEmpty() && imports.isEmpty() && !onDemand) {
             getLogger().info("No Java resource packs found.");
             stopHosting();
             return;
@@ -141,12 +149,12 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         http = new PackHttpServer(bind);
         http.start(prefix, catalog::route);
         getLogger().info("Serving " + packs.size() + " local Java resource pack(s) over HTTP on TCP port " + port + ".");
+        catalog.startImports(imports);
         try {
-            packOffers = new PackOfferInterceptor(this, catalog, this::hostedUrl);
+            packOffers = new PackOfferInterceptor(this, catalog, this::hostedUrl, byHash.keySet(), required);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             getLogger().log(Level.WARNING, "Could not intercept Java resource pack offers. The pack host is still running.", e);
         }
-        catalog.startImports(imports);
     }
 
     /**
@@ -161,11 +169,21 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
         var player = event.getPlayer();
-        getServer().getScheduler().runTask(this, () -> offerPacks(player));
+        // Allow plugins that schedule their own next-tick join offer to send it first.
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (!player.isOnline() || BedrockPlayerDetector.isBedrockPlayer(player)) {
+                return;
+            }
+            if (packOffers == null) {
+                offerPacks(player, Set.of());
+            } else {
+                packOffers.finishJoin(player, covered -> offerPacks(player, covered));
+            }
+        }, 2L);
     }
 
-    private void offerPacks(Player player) {
-        if (packStack.isEmpty() || !player.isOnline() || BedrockPlayerDetector.isBedrockPlayer(player)) {
+    private void offerPacks(Player player, Set<String> covered) {
+        if (packStack.isEmpty() || !player.isOnline()) {
             return;
         }
         var base = downloadUrls.baseUrl(player.getConnection().getVirtualHost());
@@ -176,16 +194,52 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             }
             return;
         }
-        var infos = packStack.stream().map(pack -> ResourcePackInfo.resourcePackInfo(
-                pack.id(), downloadUrls.downloadUrl(base, pack.downloadPath()), pack.sha1())).toList();
+        var infos = packStack.stream()
+                .filter(pack -> !covered.contains(pack.sha1()))
+                .map(pack -> ResourcePackInfo.resourcePackInfo(pack.id(),
+                        downloadUrls.downloadUrl(base, pack.downloadPath()), pack.sha1()))
+                .toList();
+        if (infos.isEmpty()) {
+            return;
+        }
+        var offered = new HashSet<UUID>();
+        infos.forEach(info -> offered.add(info.id()));
+        joinOffers.put(player, offered);
         player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
                 .packs(infos).replace(false).required(required)
                 .prompt(Component.text("Load the server resource packs?"))
-                .callback((id, status, audience) -> onPackStatus(player, status)).build());
+                .callback((id, status, audience) -> {
+                    if (offered.contains(id)) {
+                        onPackStatus(player, status);
+                    }
+                }).build());
     }
 
-    private void onPackStatus(Player player, ResourcePackStatus status) {
-        if (!required) {
+    void removeDuplicateJoinOffer(Player player, UUID packId) {
+        var offered = joinOffers.get(player);
+        if (player.isOnline() && offered != null && offered.remove(packId)) {
+            player.removeResourcePacks(packId);
+        }
+    }
+
+    void forgetJoinOffer(Player player, UUID packId) {
+        if (packId == null) {
+            joinOffers.remove(player);
+        } else {
+            var offered = joinOffers.get(player);
+            if (offered != null) {
+                offered.remove(packId);
+            }
+        }
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        joinOffers.remove(event.getPlayer());
+    }
+
+    void onPackStatus(Player player, ResourcePackStatus status) {
+        if (!required || !player.isOnline()) {
             return;
         }
         switch (status) {
@@ -227,6 +281,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         }
         packs = List.of();
         packStack = List.of();
+        joinOffers.clear();
         var listener = http;
         var snapshots = catalog;
         http = null;

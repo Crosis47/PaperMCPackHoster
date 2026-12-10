@@ -54,7 +54,9 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
   with the rewritten offers after validation. They measure header and batch
   cancellation, check duplicate URL and ZIP handling, hash mismatch, HTTP
   failure, redirect and size rejection, and disable the host plugin during a
-  remote-only transfer to check transport and snapshot cleanup.
+  remote-only transfer to check transport and snapshot cleanup. An unfamiliar
+  play-phase URL is mirrored once and served byte for byte, while a stalled
+  on-demand origin leaves the original offer intact.
 - The Geyser fixture checks the exact eligible UUIDs, precedence for the
   Geyser-native duplicate, uppercase and nested archives, an unpacked pack and
   the `.key` sidecar. A behavior pack and a malformed archive are included as
@@ -66,7 +68,17 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
   retries, reconnects, unmatched offers, and Netty buffer ownership. It also
   checks real Adventure callback delivery, host kick reasons, and terminal
   configuration progress for the `server.properties` pack, including mirroring
-  its exact URL when the configured SHA-1 is blank.
+  its exact URL when the configured SHA-1 is blank. A configuration pack that
+  is also exported locally covers the join offer after a successful load.
+- A next-tick optional plugin offer with the same bytes becomes the single
+  required join offer. The probe verifies that the plugin keeps its ID,
+  prompt and callback, the host enforces a failed required download, and a
+  pop before the join stack is built leaves the host's fallback offer eligible.
+  Late matching offers share the host's physical offer. The probe verifies
+  relayed acceptance and success, success replay for an already loaded
+  pack, and physical removal only after the last owner removes its offer.
+  A connection that exposes its channel through a wrapper still uses its
+  original pack tracking state.
 - The Java fixture covers the object fallback with a simulated ViaVersion
   pipeline marker. A client on a different protocol version is outside this
   smoke run.

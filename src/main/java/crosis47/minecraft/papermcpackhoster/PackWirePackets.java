@@ -99,13 +99,16 @@ final class PackWirePackets {
 
     static void writeString(ByteBuf buffer, String value) {
         var bytes = value.getBytes(StandardCharsets.UTF_8);
-        int length = bytes.length;
-        while (length >= 0x80) {
-            buffer.writeByte((length & 0x7f) | 0x80);
-            length >>>= 7;
-        }
-        buffer.writeByte(length);
+        writeVarInt(buffer, bytes.length);
         buffer.writeBytes(bytes);
+    }
+
+    static void writeVarInt(ByteBuf buffer, int value) {
+        while (value >= 0x80) {
+            buffer.writeByte((value & 0x7f) | 0x80);
+            value >>>= 7;
+        }
+        buffer.writeByte(value);
     }
 
     record Ids(int push, int pop) {

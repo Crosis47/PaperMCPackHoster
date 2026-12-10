@@ -39,12 +39,16 @@ public final class JavaOfferProbe implements AutoCloseable {
     private final String rawMarker;
 
     private JavaOfferProbe(String[] args) {
+        this(args, "PackProbe");
+    }
+
+    private JavaOfferProbe(String[] args, String name) {
         hosted = args[1];
         hostId = hosted.equals("-") ? null
                 : UUID.fromString(hosted.substring(hosted.lastIndexOf('/') - 36, hosted.lastIndexOf('/')));
         rawMarker = args[3];
         session = ClientNetworkSessionFactory.factory().setAddress("127.0.0.1", Integer.parseInt(args[0]))
-                .setProtocol(new MinecraftProtocol("PackProbe")).create();
+                .setProtocol(new MinecraftProtocol(name)).create();
         session.addListener(new SessionAdapter() {
             @Override
             public void packetReceived(Session session, Packet packet) {
@@ -71,6 +75,21 @@ public final class JavaOfferProbe implements AutoCloseable {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args[3].equals("matching-config")) {
+            try (var probe = new JavaOfferProbe(args)) {
+                probe.checkConfigOffer(args[2], SUCCESSFULLY_LOADED);
+                expectPush(probe.next(), OPENING, ORIGIN, "f".repeat(40), false, "join");
+                equal(null, probe.events.poll(400, TimeUnit.MILLISECONDS), "loaded configuration pack covers join");
+            }
+            try (var probe = new JavaOfferProbe(args)) {
+                probe.checkConfigOffer(args[2], FAILED_DOWNLOAD);
+                expectPush(probe.next(), OPENING, ORIGIN, "f".repeat(40), false, "join");
+                expectPush(probe.next(), probe.hostId, probe.hosted, true, "Load the server resource packs?");
+                probe.reply(probe.hostId, SUCCESSFULLY_LOADED);
+            }
+            System.out.println("PASS matching configuration offer avoids a second download after successful load");
+            return;
+        }
         if (args[3].equals("mirror")) {
             try (var probe = new JavaOfferProbe(args)) {
                 probe.checkMirrorOffers(args);
@@ -80,7 +99,17 @@ public final class JavaOfferProbe implements AutoCloseable {
         try (var probe = new JavaOfferProbe(args)) {
             probe.join(args[2], FAILED_DOWNLOAD);
             probe.reply(OPENING, FAILED_DOWNLOAD);
+            equal(List.of(), probe.request("object", "callback 190", "ok"), "late callback shares pending host offer");
+            probe.reply(probe.hostId, ACCEPTED);
+            equal(List.of(), probe.request("object", "status", "ACCEPTED"), "real acceptance reaches late owner");
             probe.reply(probe.hostId, SUCCESSFULLY_LOADED);
+            equal(List.of(), probe.request("object", "status", "SUCCESSFULLY_LOADED"), "real success reaches late owner");
+            equal(List.of(), probe.request("object", "callback 191", "ok"), "already loaded host offer is shared");
+            equal(List.of(), probe.request("object", "status", "SUCCESSFULLY_LOADED"), "late owner receives prior success");
+            equal(List.of(), probe.request("object", "pop 191", "ok"), "one producer can remove its share");
+            equal(List.of(), probe.request("object", "pop-id " + probe.hostId, "ok"), "producer keeps the host entry loaded");
+            equal(new ClientboundResourcePackPopPacket(probe.hostId), only(probe.request("encoded", "pop 190", probe.rawMarker)),
+                    "last owner removes the physical host entry");
             probe.exercise("object", 200);
             probe.exercise("bundle", 300);
             probe.exercise("encoded", 400);
@@ -114,16 +143,46 @@ public final class JavaOfferProbe implements AutoCloseable {
                 equal(Component.text(expected), disconnect.getReason(), "host kick for " + failure);
             }
         }
+        try (var probe = new JavaOfferProbe(args, "JoinOwner")) {
+            probe.checkConfigOffer(args[2], SUCCESSFULLY_LOADED);
+            expectPush(probe.next(), OPENING, probe.hosted, true, "join owner");
+            equal(null, probe.events.poll(400, TimeUnit.MILLISECONDS), "one centrally hosted required join offer");
+            probe.session.send(new ServerboundCustomPayloadPacket(Key.key("minecraft:register"),
+                    CHANNEL.asString().getBytes(UTF_8)));
+            probe.reply(OPENING, ACCEPTED);
+            equal(List.of(), probe.request("object", "status", "ACCEPTED"), "join owner's callback");
+            probe.reply(OPENING, FAILED_DOWNLOAD);
+            var disconnect = (DisconnectedEvent) probe.next();
+            equal(Component.text("The required server resource packs could not be downloaded. Try reconnecting."),
+                    disconnect.getReason(), "required external join offer failure");
+        }
+        try (var probe = new JavaOfferProbe(args, "JoinRemoved")) {
+            probe.checkConfigOffer(args[2], SUCCESSFULLY_LOADED);
+            expectPush(probe.next(), OPENING, probe.hosted, true, "join owner");
+            equal(new ClientboundResourcePackPopPacket(OPENING), probe.next(), "external join removal");
+            expectPush(probe.next(), probe.hostId, probe.hosted, true, "Load the server resource packs?");
+            probe.reply(probe.hostId, SUCCESSFULLY_LOADED);
+        }
+        try (var probe = new JavaOfferProbe(args, "JoinWrapped")) {
+            probe.checkConfigOffer(args[2], SUCCESSFULLY_LOADED);
+            expectPush(probe.next(), OPENING, probe.hosted, true, "join owner");
+            equal(null, probe.events.poll(400, TimeUnit.MILLISECONDS), "wrapped connection gets one offer");
+            probe.reply(OPENING, SUCCESSFULLY_LOADED);
+        }
         System.out.println("PASS Java pack lifecycle with " + args[3] + " encoded writes and simulated Via marker");
     }
 
     private void join(String configUrl, ResourcePackStatus configResult) throws Exception {
+        checkConfigOffer(configUrl, configResult);
+        expectPush(next(), OPENING, ORIGIN, "f".repeat(40), false, "join");
+        expectPush(next(), hostId, hosted, true, "Load the server resource packs?");
+        session.send(new ServerboundCustomPayloadPacket(Key.key("minecraft:register"), CHANNEL.asString().getBytes(UTF_8)));
+    }
+
+    private void checkConfigOffer(String configUrl, ResourcePackStatus configResult) throws Exception {
         expectPush(next(), CONFIG, configUrl, false, "-");
         reply(CONFIG, ACCEPTED);
         reply(CONFIG, configResult);
-        expectPush(next(), OPENING, hosted, false, "join");
-        expectPush(next(), hostId, hosted, true, "Load the server resource packs?");
-        session.send(new ServerboundCustomPayloadPacket(Key.key("minecraft:register"), CHANNEL.asString().getBytes(UTF_8)));
     }
 
     private void checkMirrorOffers(String[] args) throws Exception {
@@ -132,7 +191,7 @@ public final class JavaOfferProbe implements AutoCloseable {
         reply(CONFIG, SUCCESSFULLY_LOADED);
         equal(true, joined.await(8, TimeUnit.SECONDS), "configuration completed");
         if (hostId != null) {
-            expectPush(next(), OPENING, hosted, false, "join");
+            expectPush(next(), OPENING, ORIGIN, "f".repeat(40), false, "join");
             expectPush(next(), hostId, hosted, true, "Load the server resource packs?");
             reply(OPENING, SUCCESSFULLY_LOADED);
             reply(hostId, SUCCESSFULLY_LOADED);
