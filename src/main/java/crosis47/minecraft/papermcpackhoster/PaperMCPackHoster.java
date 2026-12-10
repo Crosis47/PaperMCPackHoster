@@ -1,33 +1,22 @@
 package crosis47.minecraft.papermcpackhoster;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.function.Function;
 import java.util.logging.Level;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import net.kyori.adventure.resource.ResourcePackInfo;
 import net.kyori.adventure.resource.ResourcePackRequest;
+import net.kyori.adventure.resource.ResourcePackStatus;
 import net.kyori.adventure.text.Component;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -36,13 +25,10 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     private PackCatalog catalog;
     private GeyserPackStager geyserPacks;
     private PackOfferInterceptor packOffers;
-    private HttpServer http;
-    private ExecutorService requests;
+    private PackHttpServer http;
     private List<PackCatalog.HostedPack> packs = List.of();
     private List<PackCatalog.HostedPack> packStack = List.of();
-    private URI publicUrl;
-    private String downloadPrefix;
-    private int port;
+    private PackDownloadUrls downloadUrls;
     private boolean required;
     private boolean warnedMissingHost;
 
@@ -80,15 +66,16 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             if (Files.isRegularFile(config)) {
                 Files.copy(config, staging.resolve("config.yml"));
             }
-            var oldPacks = legacy.resolve("packs");
-            if (Files.isDirectory(oldPacks, LinkOption.NOFOLLOW_LINKS)) {
-                try (var files = Files.walk(oldPacks)) {
-                    for (var file : files.toList()) {
-                        var target = staging.resolve("packs").resolve(oldPacks.relativize(file));
-                        if (Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS)) {
-                            Files.createDirectories(target);
-                        } else if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-                            Files.copy(file, target);
+            var oldPacks = legacy.toRealPath().resolve("packs");
+            var attributes = PackCatalog.packAttributes(oldPacks);
+            if (attributes != null && attributes.isDirectory()) {
+                for (var entry : PackCatalog.packTree(oldPacks)) {
+                    var target = staging.resolve("packs").resolve(oldPacks.relativize(entry.path()));
+                    if (entry.folder()) {
+                        Files.createDirectories(target);
+                    } else {
+                        try (var output = Files.newOutputStream(target)) {
+                            PackCatalog.copyPackFile(entry.path(), output);
                         }
                     }
                 }
@@ -113,7 +100,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         }
         try {
             startHosting();
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (IOException | RuntimeException e) {
             getLogger().log(Level.SEVERE, "Could not start the resource pack host.", e);
             stopHosting();
         }
@@ -121,29 +108,24 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
 
     private void startHosting() throws IOException {
         var config = getConfig();
-        port = config.getInt("port", 31651);
+        var port = config.getInt("port", 31651);
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("port must be between 1 and 65535.");
         }
         required = config.getBoolean("required", true);
-        var override = config.getString("public-url", "").strip();
-        publicUrl = override.isEmpty() ? null : URI.create(override).normalize();
-        if (publicUrl != null && (!("http".equalsIgnoreCase(publicUrl.getScheme())
-                || "https".equalsIgnoreCase(publicUrl.getScheme())) || publicUrl.getHost() == null
-                || publicUrl.getRawUserInfo() != null || publicUrl.getRawQuery() != null
-                || publicUrl.getRawFragment() != null)) {
-            throw new IllegalArgumentException("public-url must be an HTTP or HTTPS base URL.");
-        }
-        downloadPrefix = (publicUrl == null ? "" : publicUrl.getPath().replaceFirst("/+$", "")) + "/packs/";
+        downloadUrls = new PackDownloadUrls(port, config.getString("public-url", ""));
 
-        catalog = new PackCatalog(getLogger());
+        var prefix = downloadUrls.prefix();
+        catalog = new PackCatalog(getLogger(), prefix);
         packs = catalog.discover(this);
         var byHash = new LinkedHashMap<String, PackCatalog.HostedPack>();
         for (var pack : packs) {
             byHash.putLast(pack.sha1(), pack);
         }
         packStack = List.copyOf(byHash.values());
-        var imports = catalog.importPacks(packStack, getServer().getServerResourcePack(), config.getStringList("remote-packs"));
+        var serverPack = getServer().getServerResourcePack();
+        var imports = catalog.remoteUrls(serverPack == null ? null : serverPack.getUrl(),
+                serverPack == null ? null : serverPack.getHash(), config.getStringList("remote-packs"));
         if (packs.isEmpty() && imports.isEmpty()) {
             getLogger().info("No Java resource packs found.");
             stopHosting();
@@ -155,21 +137,16 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             address = getServer().getIp();
         }
         var bind = address.isEmpty() ? new InetSocketAddress(port) : new InetSocketAddress(address, port);
-        var routes = Stream.concat(packs.stream(), imports.values().stream()).distinct().collect(Collectors.toUnmodifiableMap(
-                pack -> downloadPrefix + pack.downloadPath(), Function.identity()));
-        http = HttpServer.create(bind, 0);
-        requests = Executors.newVirtualThreadPerTaskExecutor();
-        http.setExecutor(requests);
-        http.createContext(downloadPrefix, exchange -> serve(exchange, routes));
-        http.start();
-        getLogger().info("Serving " + routes.size() + " Java resource pack(s) over HTTP on TCP port " + port + ".");
+        catalog.publishLocal(packs, packStack);
+        http = new PackHttpServer(bind);
+        http.start(prefix, catalog::route);
+        getLogger().info("Serving " + packs.size() + " local Java resource pack(s) over HTTP on TCP port " + port + ".");
         try {
-            var hosted = new ArrayList<>(packStack);
-            hosted.addAll(imports.values());
-            packOffers = new PackOfferInterceptor(this, hosted, imports, this::hostedUrl);
+            packOffers = new PackOfferInterceptor(this, catalog, this::hostedUrl);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             getLogger().log(Level.WARNING, "Could not intercept Java resource pack offers. The pack host is still running.", e);
         }
+        catalog.startImports(imports);
     }
 
     /**
@@ -191,7 +168,7 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         if (packStack.isEmpty() || !player.isOnline() || BedrockPlayerDetector.isBedrockPlayer(player)) {
             return;
         }
-        var base = baseUrl(player.getConnection().getVirtualHost());
+        var base = downloadUrls.baseUrl(player.getConnection().getVirtualHost());
         if (base == null) {
             if (!warnedMissingHost) {
                 warnedMissingHost = true;
@@ -200,49 +177,31 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             return;
         }
         var infos = packStack.stream().map(pack -> ResourcePackInfo.resourcePackInfo(
-                pack.id(), downloadUrl(base, downloadPrefix + pack.downloadPath()), pack.sha1())).toList();
+                pack.id(), downloadUrls.downloadUrl(base, pack.downloadPath()), pack.sha1())).toList();
         player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
                 .packs(infos).replace(false).required(required)
-                .prompt(Component.text("Load the server resource packs?")).build());
+                .prompt(Component.text("Load the server resource packs?"))
+                .callback((id, status, audience) -> onPackStatus(player, status)).build());
     }
 
-    @EventHandler
-    public void onPackStatus(PlayerResourcePackStatusEvent event) {
-        if (!required || packs.stream().noneMatch(pack -> pack.id().equals(event.getID()))) {
+    private void onPackStatus(Player player, ResourcePackStatus status) {
+        if (!required) {
             return;
         }
-        switch (event.getStatus()) {
-            case DECLINED, FAILED_DOWNLOAD, INVALID_URL, FAILED_RELOAD -> event.getPlayer().kick(
+        switch (status) {
+            case DECLINED -> player.kick(
                     Component.text("The server resource packs are required. Enable server resource packs and reconnect."));
+            case FAILED_DOWNLOAD, INVALID_URL -> player.kick(
+                    Component.text("The required server resource packs could not be downloaded. Try reconnecting."));
+            case FAILED_RELOAD -> player.kick(
+                    Component.text("The required server resource packs could not be applied. Try reconnecting."));
             default -> { }
         }
     }
 
     private URI hostedUrl(InetSocketAddress host, PackCatalog.HostedPack pack) {
-        var base = baseUrl(host);
-        return base == null ? null : downloadUrl(base, downloadPrefix + pack.downloadPath());
-    }
-
-    private URI baseUrl(InetSocketAddress host) {
-        if (publicUrl != null) {
-            return publicUrl;
-        }
-        if (host == null) {
-            return null;
-        }
-        try {
-            return new URI("http", null, host.getHostString(), port, null, null, null);
-        } catch (URISyntaxException e) {
-            return null;
-        }
-    }
-
-    private static URI downloadUrl(URI base, String path) {
-        try {
-            return new URI(base.getScheme(), null, base.getHost(), base.getPort(), path, null, null);
-        } catch (URISyntaxException e) {
-            throw new IllegalArgumentException("Invalid resource pack download URL.", e);
-        }
+        var base = downloadUrls.baseUrl(host);
+        return base == null ? null : downloadUrls.downloadUrl(base, pack.downloadPath());
     }
 
     @Override
@@ -259,52 +218,32 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
     }
 
     private void stopHosting() {
+        if (catalog != null) {
+            catalog.cancelImports();
+        }
         if (packOffers != null) {
             packOffers.close();
             packOffers = null;
         }
         packs = List.of();
         packStack = List.of();
-        if (http != null) {
-            http.stop(0);
-            http = null;
-        }
-        if (requests != null) {
-            requests.shutdownNow();
-            requests = null;
-        }
-        if (catalog != null) {
-            try {
-                catalog.close();
-            } catch (IOException e) {
-                getLogger().log(Level.WARNING, "Could not remove the temporary resource pack files.", e);
-            }
-            catalog = null;
+        var listener = http;
+        var snapshots = catalog;
+        http = null;
+        catalog = null;
+        if (listener == null) {
+            releaseSnapshots(snapshots);
+        } else if (!listener.stop(() -> releaseSnapshots(snapshots))) {
+            getLogger().warning("Pack HTTP workers are still stopping. Temporary files will be removed when they exit.");
         }
     }
 
-    private static void serve(HttpExchange exchange, Map<String, PackCatalog.HostedPack> routes) throws IOException {
-        try (exchange) {
-            var pack = routes.get(exchange.getRequestURI().getPath());
-            if (pack == null) {
-                exchange.sendResponseHeaders(404, -1);
-                return;
-            }
-            exchange.getResponseHeaders().set("Content-Type", "application/zip");
-            exchange.getResponseHeaders().set("Cache-Control", "public, max-age=31536000, immutable");
-            switch (exchange.getRequestMethod()) {
-                case "GET" -> {
-                    exchange.sendResponseHeaders(200, pack.length());
-                    Files.copy(pack.snapshot(), exchange.getResponseBody());
-                }
-                case "HEAD" -> {
-                    exchange.getResponseHeaders().set("Content-Length", Long.toString(pack.length()));
-                    exchange.sendResponseHeaders(200, -1);
-                }
-                default -> {
-                    exchange.getResponseHeaders().set("Allow", "GET, HEAD");
-                    exchange.sendResponseHeaders(405, -1);
-                }
+    private void releaseSnapshots(PackCatalog snapshots) {
+        if (snapshots != null) {
+            try {
+                snapshots.close();
+            } catch (IOException e) {
+                getLogger().log(Level.WARNING, "Could not remove the temporary resource pack files.", e);
             }
         }
     }

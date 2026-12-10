@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -12,10 +13,12 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import ExitStack
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 from uuid import UUID
 from zipfile import ZipFile, ZipInfo
@@ -112,7 +115,7 @@ notify-on-new-bedrock-update: false
 
 
 def compile_probe(args, root, source, libraries):
-    classpath = os.pathsep.join(map(str, (root, args.geyser, *libraries)))
+    classpath = os.pathsep.join(map(str, (root, *libraries)))
     result = subprocess.run(
         [args.javac, "-cp", classpath, "-d", root, HERE / f"{source}.java"],
         capture_output=True, text=True, timeout=60,
@@ -121,8 +124,7 @@ def compile_probe(args, root, source, libraries):
     return classpath
 
 
-def prepare_bedrock(args, root, plugins):
-    # Compile the fixture before startup from the API and libraries in Paperclip.
+def paper_libraries(args, root):
     libs = root / "probe-libs"
     libs.mkdir()
     with ZipFile(args.paper) as paper:
@@ -130,7 +132,11 @@ def prepare_bedrock(args, root, plugins):
             if entry.startswith("META-INF/libraries/") and entry.endswith(".jar"):
                 with paper.open(entry) as source, (libs / Path(entry).name).open("xb") as dest:
                     shutil.copyfileobj(source, dest)
-    compile_probe(args, root, "PackFixture", [libs / "*"])
+    return libs / "*"
+
+
+def prepare_bedrock(args, root, plugins):
+    compile_probe(args, root, "PackFixture", [args.geyser, paper_libraries(args, root)])
     with ZipFile(plugins / "PackFixture.jar", "w") as fixture:
         fixture.write(root / "PackFixture.class", "PackFixture.class")
         fixture.writestr("plugin.yml", """name: PackFixture
@@ -139,6 +145,28 @@ main: PackFixture
 api-version: '26.3'
 depend: [Geyser-Spigot, PaperMCPackHoster]
 """)
+
+
+def prepare_java_offers(args, root, plugins):
+    patch = subprocess.run([args.java, "-Dpaperclip.patchonly=true", "-jar", args.paper],
+                           cwd=root, capture_output=True, text=True, timeout=60)
+    require(patch.returncode == 0, f"Paperclip could not unpack the server:\n{patch.stderr}")
+    with ZipFile(args.paper) as paper:
+        _, _, version_jar = paper.read("META-INF/versions.list").decode().strip().split("\t")
+    libraries = sorted((root / "libraries").rglob("*.jar"))
+    compile_probe(args, root, "JavaOfferFixture", [root / "versions" / version_jar, *libraries])
+    with ZipFile(plugins / "JavaOfferFixture.jar", "w") as fixture:
+        fixture.write(root / "JavaOfferFixture.class", "JavaOfferFixture.class")
+        fixture.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\npaperweight-mappings-namespace: mojang\r\n\r\n")
+        fixture.writestr("plugin.yml", """name: JavaOfferFixture
+version: '1'
+main: JavaOfferFixture
+api-version: '26.3'
+depend: [PaperMCPackHoster]
+""")
+    client = root / "java-client"
+    client.mkdir()
+    return compile_probe(args, client, "JavaOfferProbe", [args.geyser, *libraries])
 
 
 def import_origin():
@@ -160,21 +188,120 @@ def import_origin():
     return HTTPServer((LOOPBACK, 0), Origin), data
 
 
-def check_http(port, label, identity, expected):
+class MirrorOrigin(ThreadingHTTPServer):
+    def __init__(self):
+        self.data = java_pack("Controlled Java mirror")
+        self.hits = Counter()
+        self.started = {}
+        self.closed = {}
+        self.release = threading.Event()
+
+        class Origin(BaseHTTPRequestHandler):
+            def do_GET(handler):
+                path = urlsplit(handler.path).path
+                self.hits[path] += 1
+                self.started.setdefault(path, time.monotonic())
+                if path == "/redirect.zip":
+                    handler.send_response(302)
+                    handler.send_header("Location", "/redirect-target.zip")
+                    handler.end_headers()
+                    return
+                if path == "/failed.zip":
+                    handler.send_error(503)
+                    return
+                if path != "/headers.zip":
+                    handler.send_response(200)
+                    size = 250 * 1024 * 1024 + 1 if path == "/oversize.zip" else len(self.data)
+                    handler.send_header("Content-Length", str(size))
+                    handler.end_headers()
+                if path == "/oversize.zip":
+                    return
+                if path not in ("/hold.zip", "/body.zip", "/headers.zip"):
+                    handler.wfile.write(self.data)
+                    return
+                if path != "/headers.zip":
+                    handler.wfile.write(self.data[:1])
+                    handler.wfile.flush()
+                until = time.monotonic() + 22
+                while time.monotonic() < until:
+                    if path == "/hold.zip" and self.release.is_set():
+                        handler.wfile.write(self.data[1:])
+                        return
+                    readable, _, _ = select.select([handler.connection], [], [], 0.02)
+                    if readable:
+                        try:
+                            if handler.connection.recv(1):
+                                continue
+                        except ConnectionResetError:
+                            pass
+                        self.closed[path] = time.monotonic()
+                        return
+
+            def log_message(self, *_args):
+                pass
+
+        super().__init__((LOOPBACK, 0), Origin)
+
+    def url(self, path):
+        return f"http://{LOOPBACK}:{self.server_port}{path}"
+
+
+def download_route(port, identity, expected, public_url=""):
     pack_id = UUID(bytes=hashlib.md5(identity.encode()).digest(), version=3)
     digest = hashlib.sha1(expected).hexdigest()
-    route = f"http://{LOOPBACK}:{port}/packs/{pack_id}/"
-    with HTTP.open(route + digest + ".zip", timeout=5) as response:
+    base_path = urlsplit(public_url).path.rstrip("/")
+    return f"http://{LOOPBACK}:{port}{base_path}/packs/{pack_id}/{digest}.zip"
+
+
+def eventually(check, label, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not check():
+        require(time.monotonic() < deadline, f"Timed out waiting for {label}")
+        time.sleep(0.05)
+
+
+def http_status(url):
+    try:
+        with HTTP.open(url, timeout=2) as response:
+            return response.status
+    except HTTPError as error:
+        error.close()
+        return error.code
+
+
+def check_http(port, label, identity, expected, public_url="", wait=False):
+    route = download_route(port, identity, expected, public_url)
+    if wait:
+        eventually(lambda: http_status(route) == 200, label)
+    digest = hashlib.sha1(expected).hexdigest()
+    with HTTP.open(route, timeout=5) as response:
         received = response.read()
     require(received == expected, f"{label} HTTP archive bytes differed")
     require(hashlib.sha1(received).hexdigest() == digest, f"{label} HTTP SHA-1 differed")
     try:
-        with HTTP.open(route + "0" * 40 + ".zip", timeout=5):
+        with HTTP.open(route.removesuffix(digest + ".zip") + "0" * 40 + ".zip", timeout=5):
             raise RuntimeError(f"{label} served a route with the wrong SHA-1")
     except HTTPError as error:
         error.close()
         require(error.code == 404, f"{label} wrong SHA-1 returned HTTP {error.code}, expected 404")
     print(f"PASS {label} HTTP archive and SHA-1 {digest}", flush=True)
+    if public_url:
+        path = urlsplit(route).path.removeprefix(urlsplit(public_url).path.rstrip("/"))
+        return public_url.rstrip("/") + path
+    return route
+
+
+def check_http_policy(args):
+    with tempfile.TemporaryDirectory(prefix="pack-http-policy-", dir=args.work_dir) as directory:
+        root = Path(directory)
+        path = root / "snapshot.zip"
+        put(path, java_pack("Synthetic HTTP policy probe"))
+        classpath = compile_probe(args, root, "PackHttpProbe", [args.plugin])
+        probe = ["-cp", classpath, "crosis47.minecraft.papermcpackhoster.PackHttpProbe", path]
+        for options, mode in (([], []), (["-Djdk.httpserver.maxConnections=2",
+                                          "-Dsun.net.httpserver.maxReqTime=2"], ["jdk-limits"])):
+            result = subprocess.run([args.java, *options, *probe, *mode], cwd=root, timeout=35)
+            require(result.returncode == 0, f"HTTP policy probe failed ({result.returncode})")
 
 
 def stop(process):
@@ -192,13 +319,18 @@ def stop(process):
             process.wait()
 
 
-def await_server(process, console, bedrock):
+def await_server(process, console, bedrock, rejected_prefix=False, local_packs=1):
     deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         log = console.read_text(encoding="utf-8", errors="replace")
         require(process.poll() is None, f"Paper exited during startup ({process.returncode})")
         if 'For help, type "help"' in log:
-            require("Serving 2 Java resource pack(s)" in log, "Expected two Java HTTP routes")
+            if rejected_prefix:
+                require("public-url path must use unreserved URL characters" in log,
+                        "expected startup rejection of escaped public-url")
+                require("local Java resource pack(s) over HTTP" not in log, "invalid public-url started serving")
+                return log
+            require(f"Serving {local_packs} local Java resource pack(s)" in log, "Unexpected local Java HTTP routes")
             if not bedrock:
                 return log
             require("Could not enable Geyser resource pack staging" not in log,
@@ -211,10 +343,114 @@ def await_server(process, console, bedrock):
     raise RuntimeError("Timed out waiting for Paper startup or the Geyser registry check")
 
 
-def run(args, bedrock):
+def start_paper(args, root, scratch, output):
+    return subprocess.Popen(
+        [args.java, "-Xms512m", "-Xmx1600m", "-Dterminal.jline=false",
+         "-Dterminal.ansi=false", f"-Djava.io.tmpdir={scratch}", "-jar", args.paper, "--nogui"],
+        cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+    )
+
+
+def check_rejected_prefix(args, root, scratch, console, http_port):
+    with console.open("wb") as output, start_paper(args, root, scratch, output) as process:
+        try:
+            await_server(process, console, False, rejected_prefix=True)
+            with socket.socket() as client:
+                client.settimeout(2)
+                require(client.connect_ex((LOOPBACK, http_port)) != 0, "invalid prefix opened the HTTP port")
+            require(not any(scratch.glob("papermc-pack-hoster-*")), "invalid prefix left temporary archives")
+        finally:
+            stop(process)
+    print("PASS Paper rejected an escaped public-url before binding or creating snapshots", flush=True)
+
+
+def run_java_probe(args, root, scratch, java_classpath, *probe_args, timeout=90):
+    result = subprocess.run(
+        [args.java, "--enable-native-access=ALL-UNNAMED", f"-Djava.io.tmpdir={scratch}",
+         "-cp", java_classpath, "JavaOfferProbe", *probe_args], cwd=root / "java-client", timeout=timeout,
+    )
+    require(result.returncode == 0, f"Java offer probe failed ({result.returncode})")
+
+
+def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, origin, upstream, local):
+    digest = hashlib.sha1(origin.data).hexdigest()
+    identity = "ServerPackHost:url:"
+    local_url = "-" if local is None else check_http(http_port, "Local pack while mirrors are pending",
+                                                       "ServerPackHost:ServerPackHost/java.zip", local)
+
+    def probe(config_url, config_hash, *offers):
+        run_java_probe(args, root, scratch, java_classpath, str(java_port), local_url, config_url,
+                       "mirror", config_hash, *offers, timeout=25)
+
+    if local is None:
+        mirror = origin.url("/upstream.zip")
+        hosted = check_http(http_port, "Remote-only mirror", identity + mirror, origin.data, wait=True)
+        wrong_hash = "f" * 40
+        require(http_status(download_route(http_port, identity + upstream, origin.data)) == 404,
+                "hash-mismatched server pack was published")
+        eventually(lambda: "/body.zip" in origin.started, "held download before plugin disable")
+        require(any(scratch.glob("papermc-pack-hoster-*/remote-*.zip")), "expected remote snapshots before disable")
+        disabled_at = time.monotonic()
+        probe(upstream, wrong_hash, mirror, hosted, digest, "disable")
+        eventually(lambda: "/body.zip" in origin.closed, "transport cancellation on plugin disable", timeout=3)
+        cancellation = origin.closed["/body.zip"] - disabled_at
+        require(0 <= cancellation < 8, "origin did not close within the disable test window")
+        eventually(lambda: not any(scratch.glob("papermc-pack-hoster-*")), "snapshot cleanup on plugin disable", timeout=3)
+        with socket.socket() as client:
+            client.settimeout(2)
+            require(client.connect_ex((LOOPBACK, http_port)) != 0, "HTTP listener remained open after plugin disable")
+        print(f"PASS remote-only mirror, configured hash mismatch and disable cleanup "
+              f"({cancellation:.2f}s including probe login)", flush=True)
+        return
+
+    eventually(lambda: "/hold.zip" in origin.started, "held startup mirror")
+    ready_after = time.monotonic() - origin.started["/hold.zip"]
+    require(ready_after < 3 and "/hold.zip" not in origin.closed, "Paper waited for the held startup mirror")
+    require(http_status(download_route(http_port, identity + upstream, origin.data)) == 404,
+            "partial archive already had a route")
+    probe(upstream, "", upstream, upstream, "")
+    origin.release.set()
+    hosted = check_http(http_port, "Verified late mirror", identity + upstream, origin.data, wait=True)
+    eventually(lambda: "/headers.zip" in origin.started, "completed aliases and failed imports")
+    alias = origin.url("/alias.zip")
+    failed = origin.url("/failed.zip?signature=fixture-private-query")
+    redirect = origin.url("/redirect.zip")
+    oversize = origin.url("/oversize.zip")
+    probe(hosted, digest, alias, hosted, digest, failed, failed, "", redirect, redirect, "", oversize, oversize, "")
+    require(origin.hits["/hold.zip"] == 1 and origin.hits["/alias.zip"] == 1,
+            "duplicate URL was downloaded or alias was not verified")
+    require(origin.hits["/redirect-target.zip"] == 0, "mirror followed a redirect")
+    require(http_status(download_route(http_port, identity + alias, origin.data)) == 404
+            and len(list(scratch.glob("papermc-pack-hoster-*/remote-*.zip"))) <= 2,
+            "duplicate bytes were published as a separate archive")
+    eventually(lambda: "/body.zip" in origin.closed, "startup batch body cancellation", timeout=15)
+    duration = origin.closed["/body.zip"] - origin.started["/hold.zip"]
+    header_duration = origin.closed["/headers.zip"] - origin.started["/headers.zip"]
+    require(9 <= duration <= 14 and 2 <= header_duration <= 6, "mirror deadlines did not bound the observed requests")
+    require(origin.hits["/skipped.zip"] == 0 and origin.hits["/over-cap.zip"] == 0,
+            "mirror queued more work after the deadline or URL cap")
+    eventually(lambda: len(list(scratch.glob("papermc-pack-hoster-*/remote-*.zip"))) == 1,
+               "removal of partial and duplicate snapshots")
+    require(http_status(download_route(http_port, identity + origin.url("/body.zip"), origin.data)) == 404,
+            "timed-out download was later published")
+    print(f"PASS local readiness ({ready_after:.2f}s after held request), early/original and late/verified offers, "
+          f"deduplication, failed/redirect/oversize responses, headers ({header_duration:.2f}s) "
+          f"and cumulative body deadline ({duration:.2f}s)", flush=True)
+
+
+def run(args, bedrock, compression=None, mirrors=None):
     mode = "Paper + Geyser/Floodgate" if bedrock else "Paper only"
+    if mirrors:
+        mode += f" ({mirrors})"
+    elif compression is not None:
+        mode += f" (Java offers, compression threshold {compression})"
     print(f"Running {mode}", flush=True)
-    origin, imported = import_origin()
+    public_url = "https://[::1]/cdn/Pack_assets~/" if compression == 1 and not mirrors else ""
+    if mirrors:
+        origin = MirrorOrigin()
+        imported = origin.data
+    else:
+        origin, imported = import_origin()
     with origin, tempfile.TemporaryDirectory(prefix="pack-hoster-smoke-", dir=args.work_dir) as directory:
         root = Path(directory)
         scratch = root / "tmp"
@@ -242,9 +478,26 @@ def run(args, bedrock):
                 prepare_bedrock(args, root, plugins)
             owner = "PackFixture" if bedrock else "ServerPackHost"
             source = "PackFixture/resource-packs" if bedrock else "PaperMCPackHoster/packs"
-            local = java_pack("Discovered Java pack")
-            put(plugins / source / "java.zip", local)
-            upstream = f"http://{LOOPBACK}:{origin.server_port}/upstream.zip"
+            local = None if mirrors == "remote-only" else java_pack("Discovered Java pack")
+            if local is not None:
+                put(plugins / source / "java.zip", local)
+            upstream_path = "/upstream.zip"
+            config_hash = hashlib.sha1(imported).hexdigest() if compression != -1 else ""
+            remote_paths = []
+            if mirrors == "readiness":
+                upstream_path = "/hold.zip?signature=fixture-private-query"
+                config_hash = ""
+                remote_paths = [upstream_path, "/alias.zip", "/alias.zip", "/failed.zip?signature=fixture-private-query",
+                                "/redirect.zip", "/oversize.zip", "/headers.zip", "/body.zip", "/skipped.zip", "/over-cap.zip"]
+            elif mirrors == "remote-only":
+                upstream_path = "/wrong-hash.zip"
+                config_hash = "f" * 40
+                remote_paths = ["/upstream.zip", "/body.zip"]
+            upstream = f"http://{LOOPBACK}:{origin.server_port}{upstream_path}"
+            java_properties = "" if compression is None else f"""white-list=false
+resource-pack-id={UUID(int=26)}
+network-compression-threshold={compression}
+"""
             put(root / "eula.txt", "eula=true\n")
             put(root / "server.properties", f"""server-ip={LOOPBACK}
 server-port={java_port}
@@ -256,37 +509,57 @@ allow-nether=false
 view-distance=2
 simulation-distance=2
 resource-pack={upstream}
-resource-pack-sha1={hashlib.sha1(imported).hexdigest()}
-""")
-            put(plugins / "PaperMCPackHoster/config.yml",
-                f"port: {http_port}\nbind-address: {LOOPBACK}\nrequired: true\n")
+resource-pack-sha1={config_hash}
+{java_properties}""")
+            config = plugins / "PaperMCPackHoster/config.yml"
+            listener_config = f"port: {http_port}\nbind-address: {LOOPBACK}\nrequired: true\n"
+            if remote_paths:
+                listener_config += "remote-packs:\n" + "".join(f"  - '{origin.url(path)}'\n" for path in remote_paths)
+            put(config, listener_config + f"public-url: '{public_url}'\n")
         console = root / "console.log"
         thread = threading.Thread(target=origin.serve_forever)
         thread.start()
         try:
+            if public_url:
+                try:
+                    put(config, listener_config + "public-url: 'https://[::1]/cdn%2Fassets/'\n")
+                    check_rejected_prefix(args, root, scratch, console, http_port)
+                finally:
+                    put(config, listener_config + f"public-url: '{public_url}'\n")
             with console.open("wb") as output:
-                with subprocess.Popen(
-                    [args.java, "-Xms512m", "-Xmx1600m", "-Dterminal.jline=false",
-                     "-Dterminal.ansi=false", f"-Djava.io.tmpdir={scratch}", "-jar", args.paper, "--nogui"],
-                    cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
-                ) as process:
+                if compression is not None:
+                    java_classpath = prepare_java_offers(args, root, plugins)
+                with start_paper(args, root, scratch, output) as process:
                     try:
-                        log = await_server(process, console, bedrock)
+                        log = await_server(process, console, bedrock, local_packs=int(local is not None))
                         for line in log.splitlines():
                             if any(marker in line for marker in (
                                 "This server is running Paper version", "Loading Geyser version",
                                 "Enabling floodgate v",
                             )):
                                 print(line, flush=True)
-                        check_http(http_port, "Discovered Java pack", f"ServerPackHost:{owner}/java.zip", local)
-                        check_http(http_port, "Imported Java pack", f"ServerPackHost:url:{upstream}", imported)
+                        if mirrors:
+                            exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, origin, upstream, local)
+                            log = console.read_text(encoding="utf-8", errors="replace")
+                            require("fixture-private-query" not in log, "logs exposed a URL query")
+                            if mirrors == "readiness":
+                                require("Java mirrors are limited to the first 8 distinct URLs" in log,
+                                        "mirror URL cap was not enforced")
+                        else:
+                            local_url = check_http(http_port, "Discovered Java pack", f"ServerPackHost:{owner}/java.zip",
+                                                   local, public_url)
+                            import_url = check_http(http_port, "Imported Java pack", f"ServerPackHost:url:{upstream}",
+                                                    imported, public_url, wait=True)
+                        if compression is not None and not mirrors:
+                            run_java_probe(args, root, scratch, java_classpath, str(java_port), local_url, import_url,
+                                           "raw" if compression == -1 else "compressed")
                         if bedrock:
                             print("PASS Geyser registry eligibility, UUID precedence and .key", flush=True)
                             # Paperclip also unpacks Gson and Netty from the Mojang server bundle.
                             client = root / "bedrock-client"
                             client.mkdir()
                             classpath = compile_probe(args, client, "BedrockDownloadProbe",
-                                                      sorted((root / "libraries").rglob("*.jar")))
+                                                      [args.geyser, *sorted((root / "libraries").rglob("*.jar"))])
                             probe = subprocess.run(
                                 [args.java, "--enable-native-access=ALL-UNNAMED",
                                  f"-Djava.io.tmpdir={scratch}", "-cp", classpath, "BedrockDownloadProbe",
@@ -296,6 +569,7 @@ resource-pack-sha1={hashlib.sha1(imported).hexdigest()}
                             require(probe.returncode == 0, f"Bedrock download probe failed ({probe.returncode})")
                     finally:
                         stop(process)
+                require(not any(scratch.glob("papermc-pack-hoster-*")), "Paper shutdown left temporary archives")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise RuntimeError(f"{mode}: {error}\nPaper console tail:\n"
                                + console.read_text(encoding="utf-8", errors="replace")[-7000:]) from error
@@ -312,6 +586,7 @@ def sha256(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("paper", "bedrock", "both"), default="both")
+    parser.add_argument("--java-offers", action="store_true", help="exercise Java offers in Paper mode using --geyser as client code")
     parser.add_argument("--java", default="java")
     parser.add_argument("--javac", default="javac")
     parser.add_argument("--paper", type=Path)
@@ -324,27 +599,32 @@ def main():
                         help="parent for disposable servers (default: repository target directory)")
     parser.add_argument("--accept-eula", action="store_true", help="write eula=true in each disposable server")
     args = parser.parse_args()
+    if args.java_offers and args.mode == "bedrock":
+        parser.error("--java-offers requires Paper mode")
     common = []
-    geyser = []
+    client = []
+    bedrock = []
     for name in ("paper", "plugin", "geyser", "floodgate", "mojang_server"):
         path = getattr(args, name)
         if path and path.is_file():
             setattr(args, name, path.resolve())
         elif name != "mojang_server" or path:
-            missing = geyser if name in ("geyser", "floodgate") else common
+            missing = {"geyser": client, "floodgate": bedrock}.get(name, common)
             missing.append("--" + name.replace("_", "-") + " JAR")
-    for name, missing in (("java", common), ("javac", geyser)):
+    for name in ("java", "javac"):
         executable = shutil.which(getattr(args, name))
         if executable:
             setattr(args, name, Path(executable).resolve())
         else:
-            missing.append(f"Java 25 {name} executable")
+            common.append(f"Java 25 {name} executable")
     if not args.accept_eula:
         common.append("--accept-eula")
 
     ran = False
     for mode in ("paper", "bedrock") if args.mode == "both" else (args.mode,):
-        missing = common + (geyser if mode == "bedrock" else [])
+        missing = common + (client if mode == "bedrock" or args.java_offers else [])
+        if mode == "bedrock":
+            missing += bedrock
         if missing:
             print(f"SKIP {mode}: missing " + ", ".join(missing), flush=True)
             continue
@@ -360,7 +640,15 @@ def main():
                 path = getattr(args, name)
                 if path and path.is_file():
                     print(f"SHA-256 {name} {sha256(path)}", flush=True)
-        run(args, mode == "bedrock")
+        if mode == "paper":
+            check_http_policy(args)
+        if mode == "paper" and args.java_offers:
+            for compression in (1, -1):
+                run(args, False, compression)
+            for mirrors in ("readiness", "remote-only"):
+                run(args, False, 1, mirrors)
+        else:
+            run(args, mode == "bedrock")
         ran = True
     return 0 if ran else 77
 

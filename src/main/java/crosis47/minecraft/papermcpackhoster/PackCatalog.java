@@ -3,77 +3,135 @@ package crosis47.minecraft.papermcpackhoster;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import java.io.FilterOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
-import org.bukkit.packs.ResourcePack;
 import org.bukkit.plugin.Plugin;
 
 final class PackCatalog implements AutoCloseable {
     private static final LocalDateTime PACK_ENTRY_TIME = LocalDateTime.of(2000, 1, 1, 0, 0);
     private static final long MAX_DOWNLOAD_BYTES = 250L * 1024 * 1024;
     private static final int MAX_METADATA_BYTES = 1024 * 1024;
+    private static final int MAX_REMOTE_URLS = 8;
+    private static final Duration IMPORT_BUDGET = Duration.ofSeconds(12);
+    private static final Duration HEADER_TIMEOUT = Duration.ofSeconds(4);
     private final Path snapshots;
     private final Logger logger;
+    private final String prefix;
+    private volatile HostedIndex index = new HostedIndex(Map.of(), Map.of(), Map.of());
+    private Thread importer;
+    private volatile boolean stopping;
+    private boolean closeRequested;
 
-    PackCatalog(Logger logger) throws IOException {
+    PackCatalog(Logger logger, String prefix) throws IOException {
         this.logger = logger;
+        this.prefix = prefix;
         snapshots = Files.createTempDirectory("papermc-pack-hoster-");
     }
 
-    List<HostedPack> discover(Plugin host) throws IOException {
+    void publishLocal(List<HostedPack> packs, List<HostedPack> stack) {
+        var routes = new LinkedHashMap<String, HostedPack>();
+        packs.forEach(pack -> routes.put(prefix + pack.downloadPath(), pack));
+        var hashes = new LinkedHashMap<String, HostedPack>();
+        stack.forEach(pack -> hashes.put(pack.sha1(), pack));
+        index = new HostedIndex(Map.copyOf(routes), Map.copyOf(hashes), Map.of());
+    }
+
+    HostedPack route(String rawPath) {
+        return index.routes().get(rawPath);
+    }
+
+    HostedPack match(String originalUrl, String hash) {
+        if (stopping) {
+            return null;
+        }
+        var current = index;
+        if (!hash.isEmpty()) {
+            return current.hashes().get(hash);
+        }
+        if (!current.urls().isEmpty()) {
+            var url = packUrl(originalUrl);
+            if (url != null) {
+                return current.urls().get(url);
+            }
+        }
+        return null;
+    }
+
+    List<HostedPack> discover(Plugin host) {
         var packs = new ArrayList<HostedPack>();
+        var retained = new HashMap<String, List<Path>>();
         for (var candidate : sources(host)) {
             var source = candidate.path();
             if (candidate.owner().equals("CustomMCMMOAnvils")
                     && source.getFileName().toString().equalsIgnoreCase("combined-java.zip")) {
                 continue;
             }
-            boolean javaCandidate = candidate.folder()
-                    ? Files.isRegularFile(source.resolve("pack.mcmeta"), LinkOption.NOFOLLOW_LINKS)
-                    : candidate.hasExtension(".zip");
-            if (javaCandidate) {
-                try {
-                    capture(candidate, packs);
-                } catch (IOException | JsonParseException e) {
-                    logger.log(Level.WARNING, "Could not read Java pack " + source + ".", e);
+            try {
+                var content = candidate.content();
+                boolean javaCandidate = candidate.folder()
+                        ? isPackFile(content.resolve("pack.mcmeta"))
+                        : candidate.hasExtension(".zip") && hasJavaMetadata(content);
+                if (javaCandidate) {
+                    packs.add(capture(candidate, retained));
+                    logger.info("Discovered " + candidate.label() + ".");
                 }
+            } catch (ZipException | JsonParseException e) {
+                logger.warning("Rejected Java pack " + source + " (" + e.getMessage() + ").");
+            } catch (IOException e) {
+                logger.warning("Could not read Java pack " + source + " (" + e.getMessage() + ").");
             }
         }
         return List.copyOf(packs);
     }
 
-    Map<URI, HostedPack> importPacks(List<HostedPack> local, ResourcePack serverPack, List<String> configuredUrls) {
+    Map<URI, String> remoteUrls(String serverUrl, String serverHash, List<String> configuredUrls) {
         var urls = new LinkedHashMap<URI, String>();
-        if (serverPack != null) {
-            var url = packUrl(serverPack.getUrl());
+        if (serverUrl != null) {
+            var url = packUrl(serverUrl);
             if (url != null) {
-                var hash = serverPack.getHash();
-                urls.put(url, hash == null ? "" : hash.toLowerCase(Locale.ROOT));
+                urls.put(url, serverHash == null ? "" : serverHash.toLowerCase(Locale.ROOT));
             }
         }
         for (var configuredUrl : configuredUrls) {
@@ -81,35 +139,117 @@ final class PackCatalog implements AutoCloseable {
             if (url == null) {
                 logger.warning("Ignoring a remote-packs entry without a valid HTTP(S) URL.");
             } else {
+                if (urls.size() == MAX_REMOTE_URLS && !urls.containsKey(url)) {
+                    logger.warning("Java mirrors are limited to the first " + MAX_REMOTE_URLS + " distinct URLs.");
+                    break;
+                }
                 urls.putIfAbsent(url, "");
             }
         }
+        return Collections.unmodifiableMap(urls);
+    }
 
-        var byHash = new LinkedHashMap<String, HostedPack>();
-        local.forEach(pack -> byHash.put(pack.sha1(), pack));
-        var imports = new LinkedHashMap<URI, HostedPack>();
-        for (var entry : urls.entrySet()) {
-            var url = entry.getKey();
-            var hash = entry.getValue();
-            try {
-                var pack = byHash.get(hash);
-                if (pack == null) {
-                    var downloaded = download(url, hash);
-                    pack = byHash.putIfAbsent(downloaded.sha1(), downloaded);
-                    if (pack == null) {
-                        pack = downloaded;
-                    } else {
-                        Files.deleteIfExists(downloaded.snapshot());
+    synchronized void startImports(Map<URI, String> urls) {
+        if (!stopping && !urls.isEmpty()) {
+            importer = Thread.ofVirtual().name("Java pack mirrors").start(() -> importPacks(urls));
+        }
+    }
+
+    private void importPacks(Map<URI, String> urls) {
+        var done = new CountDownLatch(1);
+        var worker = Thread.currentThread();
+        long deadline = System.nanoTime() + IMPORT_BUDGET.toNanos();
+        try {
+            if (worker.isInterrupted()) {
+                return;
+            }
+            Thread.ofVirtual().name("Java pack mirror deadline").start(() -> {
+                try {
+                    if (!done.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                        worker.interrupt();
                     }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
-                imports.put(url, pack);
+            });
+            var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+                    .followRedirects(HttpClient.Redirect.NEVER).build();
+            try {
+                for (var entry : urls.entrySet()) {
+                    if (worker.isInterrupted() || expired(deadline)) {
+                        break;
+                    }
+                    importPack(client, entry.getKey(), entry.getValue(), deadline);
+                }
+            } finally {
+                client.shutdownNow();
+            }
+            if (expired(deadline)) {
+                logger.warning("Java mirror startup budget expired. Unresolved offers will use their original URLs.");
+            }
+        } catch (RuntimeException e) {
+            logger.warning("Could not run Java mirror initialization (" + e.getClass().getSimpleName() + ").");
+        } finally {
+            done.countDown();
+            finishImports();
+        }
+    }
+
+    private void importPack(HttpClient client, URI url, String hash, long deadline) {
+        HostedPack downloaded = null;
+        try {
+            var pack = index.hashes().get(hash);
+            if (pack == null) {
+                downloaded = download(client, url, hash, deadline);
+                pack = index.hashes().getOrDefault(downloaded.sha1(), downloaded);
+                if (pack != downloaded && Files.mismatch(pack.snapshot(), downloaded.snapshot()) != -1) {
+                    throw new IOException("A hosted archive with the same SHA-1 contains different bytes.");
+                }
+            }
+            if (publishMirror(url, pack, deadline)) {
+                if (pack == downloaded) {
+                    downloaded = null; // The listener now owns this snapshot until shutdown.
+                }
                 logger.info("Mirroring Java pack from " + url.getHost() + ".");
-            } catch (IOException | RuntimeException e) {
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | RuntimeException e) {
+            if (!Thread.currentThread().isInterrupted() && !expired(deadline)) {
                 logger.warning("Could not mirror Java pack from " + url.getHost() + " ("
-                        + e.getClass().getSimpleName() + "). Its offers will use the original URL.");
+                        + e.getClass().getSimpleName() + "). Unresolved offers will use the original URL.");
+            }
+        } finally {
+            if (downloaded != null) {
+                try {
+                    Files.deleteIfExists(downloaded.snapshot());
+                } catch (IOException e) {
+                    logger.log(Level.WARNING, "Could not remove an unused mirror snapshot.", e);
+                }
             }
         }
-        return Map.copyOf(imports);
+    }
+
+    private boolean publishMirror(URI url, HostedPack pack, long deadline) {
+        var current = index;
+        var routes = new LinkedHashMap<>(current.routes());
+        routes.put(prefix + pack.downloadPath(), pack);
+        var hashes = new LinkedHashMap<>(current.hashes());
+        hashes.put(pack.sha1(), pack);
+        var urls = new LinkedHashMap<>(current.urls());
+        urls.put(url, pack);
+        var next = new HostedIndex(Map.copyOf(routes), Map.copyOf(hashes), Map.copyOf(urls));
+        synchronized (this) {
+            if (stopping || Thread.currentThread().isInterrupted() || expired(deadline)) {
+                return false;
+            }
+            index = next;
+            return true;
+        }
+    }
+
+    private static boolean expired(long deadline) {
+        return System.nanoTime() - deadline >= 0;
     }
 
     static URI packUrl(String value) {
@@ -125,12 +265,13 @@ final class PackCatalog implements AutoCloseable {
         return null;
     }
 
-    private HostedPack download(URI url, String expectedHash) throws IOException {
+    private HostedPack download(HttpClient client, URI url, String expectedHash, long deadline)
+            throws IOException, InterruptedException {
         var snapshot = Files.createTempFile(snapshots, "remote-", ".zip");
         var fingerprint = sha1();
         boolean captured = false;
         try {
-            copyDownload(url, snapshot, fingerprint);
+            copyDownload(client, url, snapshot, fingerprint, deadline);
             var hash = HexFormat.of().formatHex(fingerprint.digest());
             if ((!expectedHash.isEmpty() && !hash.equals(expectedHash)) || !isJavaPack(snapshot)) {
                 throw new IOException("The pack hash or metadata did not match.");
@@ -147,70 +288,116 @@ final class PackCatalog implements AutoCloseable {
         }
     }
 
-    private static void copyDownload(URI url, Path snapshot, MessageDigest fingerprint) throws IOException {
-        var connection = (HttpURLConnection) url.toURL().openConnection();
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(3_000);
-        connection.setReadTimeout(5_000);
-        connection.setRequestProperty("Accept-Encoding", "identity");
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+    private static void copyDownload(HttpClient client, URI url, Path snapshot, MessageDigest fingerprint,
+                                     long deadline) throws IOException, InterruptedException {
+        long started = System.nanoTime();
+        long timeout = Math.min(HEADER_TIMEOUT.toNanos(), deadline - started);
+        if (timeout <= 0) {
+            throw new IOException("The Java mirror startup budget expired.");
+        }
+        var request = HttpRequest.newBuilder(url).header("Accept-Encoding", "identity").build();
+        // Asynchronous dispatch keeps the worker's wait bounded even during address resolution.
+        var pending = client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response;
         try {
-            if (connection.getResponseCode() != HttpURLConnection.HTTP_OK
-                    || connection.getContentLengthLong() > MAX_DOWNLOAD_BYTES) {
+            response = pending.get(Math.max(0, started + timeout - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException | TimeoutException e) {
+            if (!pending.cancel(true)) {
+                // Headers can arrive concurrently with cancellation. Close any unclaimed response body.
+                pending.thenAccept(unclaimed -> {
+                    try {
+                        unclaimed.body().close();
+                    } catch (IOException ignored) {
+                        // The response is being discarded.
+                    }
+                });
+            }
+            if (e instanceof InterruptedException interrupted) {
+                throw interrupted;
+            }
+            throw new HttpTimeoutException("Timed out waiting for mirror response headers.");
+        } catch (ExecutionException e) {
+            throw new IOException("Could not receive mirror response headers.", e.getCause());
+        }
+        // Java 25's streaming body closes its subscription when a blocked read is interrupted.
+        try (var input = response.body()) {
+            if (response.statusCode() != 200
+                    || response.headers().firstValueAsLong("Content-Length").orElse(-1) > MAX_DOWNLOAD_BYTES) {
                 throw new IOException("The pack URL did not return an acceptable download.");
             }
-            try (var input = connection.getInputStream();
-                 var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
+            try (var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
                 var buffer = new byte[64 * 1024];
                 long remaining = MAX_DOWNLOAD_BYTES;
                 int count;
                 while ((count = input.read(buffer)) >= 0) {
                     remaining -= count;
-                    if (remaining < 0 || System.nanoTime() - deadline >= 0) {
+                    if (remaining < 0 || Thread.currentThread().isInterrupted() || expired(deadline)) {
                         throw new IOException("The pack download exceeded its size or time limit.");
                     }
                     output.write(buffer, 0, count);
                 }
             }
-        } finally {
-            connection.disconnect();
         }
     }
 
-    static List<PackSource> sources(Plugin host) throws IOException {
+    static List<PackSource> sources(Plugin host) {
         var sources = new ArrayList<PackSource>();
         var plugins = host.getServer().getPluginManager().getPlugins();
         Arrays.sort(plugins, Comparator.comparing(Plugin::getName, String.CASE_INSENSITIVE_ORDER));
         for (var plugin : plugins) {
             if (plugin != host && plugin.isEnabled()) {
-                var exports = plugin.getDataFolder().toPath().resolve("resource-packs");
-                collect(plugin.getName(), exports, false, sources, host.getLogger());
+                collect(plugin, "resource-packs", false, sources, host.getLogger());
             }
         }
-        var userPacks = host.getDataFolder().toPath().resolve("packs");
-        Files.createDirectories(userPacks);
-        collect(host.getName(), userPacks, true, sources, host.getLogger());
+        collect(host, "packs", true, sources, host.getLogger());
         return sources;
     }
 
-    private static void collect(String owner, Path directory, boolean localPack, List<PackSource> sources,
+    private static void collect(Plugin plugin, String name, boolean localPack, List<PackSource> sources,
                                 Logger logger) {
-        if (!Files.isDirectory(directory)) {
-            return;
-        }
-        try (var candidates = Files.list(directory)) {
-            for (var source : candidates.sorted().toList()) {
-                boolean folder = Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS);
-                if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) || folder) {
-                    sources.add(new PackSource(owner, source, localPack, folder));
+        var data = plugin.getDataFolder().toPath();
+        var sourceRoot = data.resolve(name);
+        try {
+            Path resolvedData;
+            try {
+                resolvedData = data.toRealPath();
+            } catch (NoSuchFileException e) {
+                if (Files.exists(data, LinkOption.NOFOLLOW_LINKS)) {
+                    throw e;
+                }
+                if (!localPack) {
+                    return;
+                }
+                resolvedData = Files.createDirectories(data).toRealPath();
+            }
+            var directory = resolvedData.resolve(name);
+            var attributes = packAttributes(directory);
+            if (attributes == null && !Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+                if (!localPack) {
+                    return;
+                }
+                Files.createDirectory(directory);
+            } else if (attributes == null || !attributes.isDirectory()) {
+                logger.warning("Ignoring resource pack directory " + sourceRoot + " (expected a direct directory).");
+                return;
+            }
+            for (var content : list(directory).stream().sorted().toList()) {
+                var source = sourceRoot.resolve(content.getFileName());
+                try {
+                    var entry = directAttributes(content);
+                    if (entry != null) {
+                        sources.add(new PackSource(plugin.getName(), source, content, localPack, entry.isDirectory()));
+                    }
+                } catch (IOException e) {
+                    logger.warning("Could not inspect pack source " + source + " (" + e.getMessage() + ").");
                 }
             }
         } catch (IOException e) {
-            logger.log(Level.WARNING, "Could not inspect resource packs in " + directory + ".", e);
+            logger.warning("Could not inspect resource packs in " + sourceRoot + " (" + e.getMessage() + ").");
         }
     }
 
-    private void capture(PackSource candidate, List<HostedPack> packs) throws IOException {
+    private HostedPack capture(PackSource candidate, Map<String, List<Path>> retained) throws IOException {
         var source = candidate.path();
         var fingerprint = sha1();
         // Keep pack IDs stable across the host plugin rename.
@@ -222,29 +409,52 @@ final class PackCatalog implements AutoCloseable {
         try {
             try (var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
                 if (candidate.folder()) {
-                    zipFolder(source, output);
+                    zipFolder(candidate.content(), output);
                 } else {
-                    Files.copy(source, output);
+                    copyPackFile(candidate.content(), output);
                 }
             }
             if (!isJavaPack(snapshot)) {
-                return;
+                throw new JsonParseException("snapshot has no root pack.mcmeta");
             }
             var hash = HexFormat.of().formatHex(fingerprint.digest());
-            packs.add(new HostedPack(id, hash, source.toAbsolutePath().normalize(), snapshot, Files.size(snapshot)));
+            var length = Files.size(snapshot);
+            var matches = retained.computeIfAbsent(hash, ignored -> new ArrayList<>());
+            for (var existing : matches) {
+                if (Files.mismatch(existing, snapshot) == -1) {
+                    return new HostedPack(id, hash, source.toAbsolutePath().normalize(), existing, length);
+                }
+            }
+            matches.add(snapshot);
             captured = true;
-            logger.info("Discovered " + candidate.label() + ".");
+            return new HostedPack(id, hash, source.toAbsolutePath().normalize(), snapshot, length);
         } finally {
             if (!captured) {
-                Files.deleteIfExists(snapshot);
+                try {
+                    Files.deleteIfExists(snapshot);
+                } catch (IOException e) {
+                    logger.log(Level.WARNING, "Could not remove the unused snapshot for " + candidate.label() + ".", e);
+                }
             }
         }
     }
 
+    private static boolean hasJavaMetadata(Path file) throws IOException {
+        requirePackFile(file);
+        try (var zip = new ZipFile(file.toFile())) {
+            return javaMetadata(zip) != null;
+        }
+    }
+
+    private static ZipEntry javaMetadata(ZipFile zip) {
+        var metadata = zip.getEntry("pack.mcmeta");
+        return metadata == null || metadata.isDirectory() ? null : metadata;
+    }
+
     private static boolean isJavaPack(Path file) throws IOException {
         try (var zip = new ZipFile(file.toFile())) {
-            var metadata = zip.getEntry("pack.mcmeta");
-            if (metadata == null || metadata.isDirectory()) {
+            var metadata = javaMetadata(zip);
+            if (metadata == null) {
                 return false;
             }
             try (var input = zip.getInputStream(metadata)) {
@@ -252,23 +462,105 @@ final class PackCatalog implements AutoCloseable {
                 if (content.length > MAX_METADATA_BYTES
                         || !(JsonParser.parseString(new String(content, StandardCharsets.UTF_8)) instanceof JsonObject root)
                         || !(root.get("pack") instanceof JsonObject)) {
-                    throw new IOException("pack.mcmeta has no pack section.");
+                    throw new JsonParseException("pack.mcmeta is too large or has no pack section");
                 }
             }
             return true;
         }
     }
 
+    // Finish and release the ZIP writer while leaving the destination owned by its caller.
     static void zipFolder(Path root, OutputStream destination) throws IOException {
-        try (var output = new ZipOutputStream(destination); var files = Files.walk(root)) {
-            for (var file : files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).sorted().toList()) {
+        var files = packTree(root).stream().filter(entry -> !entry.folder()).map(PackEntry::path).sorted().toList();
+        try (var output = new ZipOutputStream(new FilterOutputStream(destination) {
+            @Override
+            public void write(byte[] bytes, int offset, int length) throws IOException {
+                out.write(bytes, offset, length);
+            }
+
+            @Override
+            public void close() {
+                // The caller closes the destination.
+            }
+        })) {
+            for (var file : files) {
                 var name = root.relativize(file).toString().replace(root.getFileSystem().getSeparator(), "/");
                 var entry = new ZipEntry(name);
                 entry.setTimeLocal(PACK_ENTRY_TIME);
                 output.putNextEntry(entry);
-                Files.copy(file, output);
+                copyPackFile(file, output);
                 output.closeEntry();
             }
+        }
+    }
+
+    static List<PackEntry> packTree(Path root) throws IOException {
+        var attributes = directAttributes(root);
+        if (attributes == null || !attributes.isDirectory()) {
+            throw new IOException("Pack directory is no longer a direct directory: " + root);
+        }
+        var entries = new ArrayList<PackEntry>();
+        entries.add(new PackEntry(root, true));
+        for (int index = 0; index < entries.size(); index++) {
+            var entry = entries.get(index);
+            if (entry.folder()) {
+                for (var child : list(entry.path())) {
+                    var childAttributes = directAttributes(child);
+                    if (childAttributes != null) {
+                        entries.add(new PackEntry(child, childAttributes.isDirectory()));
+                    }
+                }
+            }
+        }
+        return entries;
+    }
+
+    private static List<Path> list(Path directory) throws IOException {
+        try (var entries = Files.list(directory)) {
+            return entries.toList();
+        } catch (UncheckedIOException e) {
+            throw new IOException("Could not list " + directory, e);
+        }
+    }
+
+    // Inspect each entry under an already-resolved data directory. The real-path check
+    // also catches redirects that providers report as ordinary directories or files.
+    private static BasicFileAttributes directAttributes(Path path) throws IOException {
+        var attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if ((!attributes.isDirectory() && !attributes.isRegularFile()) || attributes.isSymbolicLink()
+                || !path.equals(path.toRealPath())) {
+            return null;
+        }
+        return attributes;
+    }
+
+    static BasicFileAttributes packAttributes(Path path) throws IOException {
+        try {
+            return directAttributes(path);
+        } catch (NoSuchFileException e) {
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw e;
+            }
+            return null;
+        }
+    }
+
+    static boolean isPackFile(Path path) throws IOException {
+        var attributes = packAttributes(path);
+        return attributes != null && attributes.isRegularFile();
+    }
+
+    static void requirePackFile(Path path) throws IOException {
+        var attributes = directAttributes(path);
+        if (attributes == null || !attributes.isRegularFile()) {
+            throw new IOException("Expected a direct pack file: " + path);
+        }
+    }
+
+    static void copyPackFile(Path source, OutputStream output) throws IOException {
+        requirePackFile(source);
+        try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS)) {
+            input.transferTo(output);
         }
     }
 
@@ -282,21 +574,100 @@ final class PackCatalog implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        deleteSnapshots(snapshots);
+        Thread worker;
+        synchronized (this) {
+            if (closeRequested) {
+                return;
+            }
+            closeRequested = true;
+            cancelImports();
+            worker = importer;
+        }
+        if (worker == null) {
+            deleteSnapshots(snapshots);
+            return;
+        }
+        // HTTP has stopped. Give a cancelled importer time to remove the files before server exit.
+        // If it is still unwinding a disk operation, it retains ownership of cleanup.
+        try {
+            worker.join(Duration.ofSeconds(1));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    synchronized void cancelImports() {
+        if (!stopping) {
+            stopping = true;
+            if (importer != null) {
+                importer.interrupt();
+            }
+        }
+    }
+
+    private void finishImports() {
+        synchronized (this) {
+            importer = null;
+            if (!closeRequested) {
+                return;
+            }
+        }
+        try {
+            deleteSnapshots(snapshots);
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Could not remove the temporary resource pack files.", e);
+        }
     }
 
     static void deleteSnapshots(Path snapshots) throws IOException {
-        List<Path> files;
-        try (var entries = Files.list(snapshots)) {
-            files = entries.toList();
-        }
-        for (var file : files) {
-            Files.deleteIfExists(file);
-        }
-        Files.deleteIfExists(snapshots);
+        deleteSnapshots(snapshots, Set.of());
     }
 
-    record PackSource(String owner, Path path, boolean localPack, boolean folder) {
+    static void deleteSnapshots(Path snapshots, Set<Path> inUse) throws IOException {
+        var failures = new IOException("Could not fully clean temporary pack directory " + snapshots);
+        try (var entries = Files.newDirectoryStream(snapshots)) {
+            for (var file : entries) {
+                if (!inUse.contains(file)) {
+                    deleteSnapshotFile(file, failures);
+                }
+            }
+        } catch (NoSuchFileException e) {
+            return;
+        } catch (DirectoryIteratorException e) {
+            failures.addSuppressed(e.getCause());
+        } catch (IOException e) {
+            failures.addSuppressed(e);
+        }
+        if (inUse.isEmpty()) {
+            deleteSnapshotFile(snapshots, failures);
+        }
+        if (failures.getSuppressed().length != 0) {
+            throw failures;
+        }
+    }
+
+    static void deleteSnapshotFiles(Path... files) throws IOException {
+        var failures = new IOException("Could not remove temporary pack files");
+        for (var file : files) {
+            deleteSnapshotFile(file, failures);
+        }
+        if (failures.getSuppressed().length != 0) {
+            throw failures;
+        }
+    }
+
+    private static void deleteSnapshotFile(Path file, IOException failures) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            failures.addSuppressed(e);
+        }
+    }
+
+    record PackEntry(Path path, boolean folder) {
+    }
+
+    record PackSource(String owner, Path path, Path content, boolean localPack, boolean folder) {
         boolean hasExtension(String extension) {
             return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(extension);
         }
@@ -310,5 +681,9 @@ final class PackCatalog implements AutoCloseable {
         String downloadPath() {
             return id + "/" + sha1 + ".zip";
         }
+    }
+
+    private record HostedIndex(Map<String, HostedPack> routes, Map<String, HostedPack> hashes,
+                               Map<URI, HostedPack> urls) {
     }
 }

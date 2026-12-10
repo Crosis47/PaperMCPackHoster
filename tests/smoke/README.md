@@ -22,6 +22,12 @@ Paperclip's cache with the server bundle SHA-256 declared in the supplied Paper
 JAR. Without it, Paperclip downloads that bundle. Geyser can download its runtime
 assets on a fresh start.
 
+Add `--java-offers` to the command above to run the Java offer regression on two
+Paper-only servers, with compression threshold 1 and with compression disabled.
+The Java probe uses the protocol client bundled in `--geyser`; the Geyser plugin
+is only installed in Bedrock mode. Use `--mode paper --java-offers` to run the
+Java offer cases without Floodgate or the Bedrock probe.
+
 Each run creates a new server directory under `target` (or `--work-dir`),
 uses loopback listeners and synthetic packs, then shuts down and deletes the
 directory. The Bedrock probe uses a self-signed identity and ephemeral keys
@@ -33,15 +39,39 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
   and a server-properties pack imported from a loopback origin. A wrong SHA-1
   route must return 404. The discovery source is the host's local directory in
   Paper-only mode and an enabled plugin export in Geyser/Floodgate mode.
+- Paper mode also runs the packaged HTTP listener with small limits and
+  controlled writers. It covers concurrent GETs, HEAD, 404, 405, 503,
+  executor rejection, disconnect and stalled-write recovery, and bounded
+  shutdown with deferred cleanup and same-port restart. A separate Java 25
+  process verifies the JDK connection cap and partial-header and silent-socket
+  expiry using JVM startup flags.
+- With `--java-offers`, the compressed case first verifies that Paper rejects
+  an escaped prefix before binding. It then restarts with a simple prefix,
+  compares the client's exact public IPv6 HTTPS URLs, and fetches those paths
+  through the local HTTP listener.
+- The Java mirror cases keep a loopback origin pending during Paper startup.
+  They compare the original configuration and URL-only offers before publication
+  with the rewritten offers after validation. They measure header and batch
+  cancellation, check duplicate URL and ZIP handling, hash mismatch, HTTP
+  failure, redirect and size rejection, and disable the host plugin during a
+  remote-only transfer to check transport and snapshot cleanup.
 - The Geyser fixture checks the exact eligible UUIDs, precedence for the
   Geyser-native duplicate, uppercase and nested archives, an unpacked pack and
   the `.key` sidecar. A behavior pack and a malformed archive are included as
   ineligible inputs. The Bedrock client checks the required offer, SHA-256,
   reassembled bytes and pack-stack membership.
+- The Java fixture exercises standalone objects, bundles, and encoded writes
+  using the same offer sequence. It checks required escalation, UUIDs, prompts,
+  suppression after confirmed load, independent removal, pop-all, terminal
+  retries, reconnects, unmatched offers, and Netty buffer ownership. It also
+  checks real Adventure callback delivery, host kick reasons, and terminal
+  configuration progress for the `server.properties` pack, including mirroring
+  its exact URL when the configured SHA-1 is blank.
+- The Java fixture covers the object fallback with a simulated ViaVersion
+  pipeline marker. A client on a different protocol version is outside this
+  smoke run.
 
-The Bedrock probe targets the codec shipped with the Geyser build below. This
-baseline covers pack hosting and staging. Java packet lifecycle and timing
-coverage belongs with its corrective patches.
+Both protocol probes use the Geyser build below.
 
 ## Tested inputs
 

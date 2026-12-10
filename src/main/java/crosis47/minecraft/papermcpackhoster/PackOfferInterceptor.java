@@ -33,12 +33,10 @@ final class PackOfferInterceptor implements AutoCloseable {
     private static final Key KEY = Key.key("papermcpackhoster", "pack_offers");
     private static final String HANDLER = "papermcpackhoster_pack_offers";
     private static final String WIRE_HANDLER = "papermcpackhoster_wire_packs";
-    private static final OfferChange DROP = new OfferChange(null, null);
 
     private final PaperMCPackHoster host;
     private final BiFunction<InetSocketAddress, PackCatalog.HostedPack, URI> downloadUrl;
-    private final Map<String, PackCatalog.HostedPack> packs = new HashMap<>();
-    private final Map<URI, PackCatalog.HostedPack> urlPacks;
+    private final PackCatalog catalog;
     private final Map<Channel, ConnectionOffers> channels = new ConcurrentHashMap<>();
     private final AtomicBoolean warned = new AtomicBoolean();
     private final Method removeListener;
@@ -50,7 +48,6 @@ final class PackOfferInterceptor implements AutoCloseable {
     private final Method pushRequired;
     private final Method pushPrompt;
     private final Class<?> popPacket;
-    private final Method popId;
     private final Class<?> statusPacket;
     private final Method statusId;
     private final Method statusAction;
@@ -68,18 +65,14 @@ final class PackOfferInterceptor implements AutoCloseable {
     private final PackWirePackets wirePackets;
     private volatile boolean closed;
 
-    PackOfferInterceptor(PaperMCPackHoster host, List<PackCatalog.HostedPack> packs,
-                         Map<URI, PackCatalog.HostedPack> urlPacks,
+    PackOfferInterceptor(PaperMCPackHoster host, PackCatalog catalog,
                          BiFunction<InetSocketAddress, PackCatalog.HostedPack, URI> downloadUrl)
             throws ReflectiveOperationException {
         this.host = host;
         this.downloadUrl = downloadUrl;
-        this.urlPacks = urlPacks;
+        this.catalog = catalog;
         var serverPack = host.getServer().getServerResourcePack();
         serverPackId = serverPack == null ? null : serverPack.getId();
-        for (var pack : packs) {
-            this.packs.putIfAbsent(pack.sha1(), pack);
-        }
 
         // Paper's server classes expose the connection before either configuration or play sends pack offers.
         var loader = host.getServer().getClass().getClassLoader();
@@ -101,7 +94,6 @@ final class PackOfferInterceptor implements AutoCloseable {
         pushRequired = pushPacket.getMethod("required");
         pushPrompt = pushPacket.getMethod("prompt");
         popPacket = loader.loadClass(packetPackage + "ClientboundResourcePackPopPacket");
-        popId = popPacket.getMethod("id");
         statusPacket = loader.loadClass(packetPackage + "ServerboundResourcePackPacket");
         statusId = statusPacket.getMethod("id");
         statusAction = statusPacket.getMethod("action");
@@ -185,8 +177,10 @@ final class PackOfferInterceptor implements AutoCloseable {
 
     private final class ConnectionOffers extends ChannelDuplexHandler {
         private final Object connection;
-        private final Map<UUID, String> offered = new HashMap<>();
+        private final Map<UUID, Integer> pending = new HashMap<>();
         private final WireOffers wire = new WireOffers();
+        private RepeatableOffer lastOffer;
+        private boolean canTrack = true;
         private boolean bedrock;
 
         private ConnectionOffers(Object connection) {
@@ -202,18 +196,16 @@ final class PackOfferInterceptor implements AutoCloseable {
                     if ((bundle || pushPacket.isInstance(packet) || popPacket.isInstance(packet))
                             && (context.pipeline().context(wire) == null
                             || wirePackets.currentIds(context.pipeline(), connection) == null)) {
-                        outbound = bundle ? rewriteBundle(packet) : intercept(packet);
+                        // Encoded writes on this connection can bypass inspection, so the stack is unknown.
+                        stopTracking();
+                        outbound = bundle ? rewriteBundle(packet) : rewrite(packet);
                     }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    stopTracking();
                     warn(e);
                 }
             }
-
-            if (outbound == null) {
-                promise.trySuccess();
-            } else {
-                context.write(outbound, promise);
-            }
+            context.write(outbound, promise);
         }
 
         private Object rewriteBundle(Object bundle) throws ReflectiveOperationException {
@@ -224,95 +216,76 @@ final class PackOfferInterceptor implements AutoCloseable {
                     var outgoing = new ArrayList<>();
                     boolean changed = false;
                     for (var member : contents) {
-                        var replacement = intercept(member);
+                        var replacement = rewrite(member);
                         changed |= replacement != member;
-                        if (replacement != null) {
-                            outgoing.add(replacement);
-                        }
+                        outgoing.add(replacement);
                     }
-                    if (!changed) {
-                        return bundle;
-                    }
-                    return outgoing.isEmpty() ? null : newBundle.newInstance(outgoing);
+                    return changed ? newBundle.newInstance(outgoing) : bundle;
                 }
             }
             return bundle;
         }
 
-        private Object intercept(Object packet) throws ReflectiveOperationException {
-            if (!bedrock && pushPacket.isInstance(packet)) {
-                return rewrite(packet);
-            }
-            if (popPacket.isInstance(packet)) {
-                var id = (Optional<?>) popId.invoke(packet);
-                if (id.isPresent()) {
-                    offered.remove(id.get());
-                } else {
-                    offered.clear();
-                }
-            }
-            return packet;
-        }
-
         private Object rewrite(Object packet) throws ReflectiveOperationException {
-            var id = (UUID) pushId.invoke(packet);
-            var change = resolveOffer(id, (String) pushUrl.invoke(packet), (String) pushHash.invoke(packet));
-            if (change == null) {
+            if (bedrock || !pushPacket.isInstance(packet)) {
                 return packet;
             }
-            return change == DROP ? null : newPush.newInstance(id, change.url(), change.hash(),
+            var url = (String) pushUrl.invoke(packet);
+            var hash = (String) pushHash.invoke(packet);
+            var mirror = resolveOffer(url, hash, packetListener.invoke(connection));
+            if (mirror == null || mirror.matches(url, hash)) {
+                return packet;
+            }
+            return newPush.newInstance(pushId.invoke(packet), mirror.url(), mirror.hash(),
                     pushRequired.invoke(packet), pushPrompt.invoke(packet));
         }
 
-        private OfferChange resolveOffer(UUID id, String originalUrl, String originalHash) throws ReflectiveOperationException {
+        private OfferChange resolveOffer(String originalUrl, String originalHash, Object listener)
+                throws ReflectiveOperationException {
             var hash = originalHash.toLowerCase(Locale.ROOT);
-            var pack = packs.get(hash);
-            if (pack == null && hash.isEmpty() && !urlPacks.isEmpty()) {
-                var url = PackCatalog.packUrl(originalUrl);
-                if (url != null) {
-                    pack = urlPacks.get(url);
-                }
-            }
+            var pack = catalog.match(originalUrl, hash);
             if (pack == null) {
-                offered.remove(id);
                 return null;
             }
 
-            var listener = packetListener.invoke(connection);
             if (commonListener.isInstance(listener) && BedrockPlayerDetector.isBedrockPlayer(host.getServer(),
                     (UUID) profileId.invoke(profile.invoke(listener)))) {
                 bedrock = true;
+                stopTracking();
                 return null;
             }
 
             var url = downloadUrl.apply((InetSocketAddress) virtualHost.get(connection), pack);
-            if (url == null) {
-                return null;
-            }
-            hash = pack.sha1();
-            if (offered.containsValue(hash) && !needsStatus(listener, id)) {
-                return DROP;
-            }
-            var address = url.toASCIIString();
-            offered.put(id, hash);
-            return address.equals(originalUrl) && hash.equals(originalHash) ? null : new OfferChange(address, hash);
+            return url == null ? null : new OfferChange(url.toASCIIString(), pack.sha1());
         }
 
-        private boolean needsStatus(Object listener, UUID id) throws IllegalAccessException {
+        private boolean hasNoStatusObligation(Object listener, UUID id) throws IllegalAccessException {
             // Vanilla can wait for this pack ID to finish configuration. Adventure callbacks also belong to an ID.
-            return id.equals(serverPackId)
-                    || (commonListener.isInstance(listener) && ((Map<?, ?>) callbacks.get(listener)).containsKey(id));
+            return !id.equals(serverPackId) && commonListener.isInstance(listener)
+                    && !((Map<?, ?>) callbacks.get(listener)).containsKey(id);
+        }
+
+        private void stopTracking() {
+            canTrack = false;
+            lastOffer = null;
+            pending.clear();
         }
 
         @Override
         public void channelRead(ChannelHandlerContext context, Object packet) {
-            if (!closed && !offered.isEmpty() && statusPacket.isInstance(packet)) {
+            if (!closed && canTrack && statusPacket.isInstance(packet)) {
                 try {
                     var action = statusAction.invoke(packet);
-                    if (!((Enum<?>) action).name().equals("SUCCESSFULLY_LOADED") && (boolean) statusTerminal.invoke(action)) {
-                        offered.remove(statusId.invoke(packet));
+                    if ((boolean) statusTerminal.invoke(action)) {
+                        var id = (UUID) statusId.invoke(packet);
+                        pending.computeIfPresent(id, (key, count) -> count == 1 ? null : count - 1);
+                        if (lastOffer != null && lastOffer.id().equals(id)
+                                && !((Enum<?>) action).name().equals("SUCCESSFULLY_LOADED")) {
+                            lastOffer = null;
+                        }
                     }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    stopTracking();
                     warn(e);
                 }
             }
@@ -337,8 +310,11 @@ final class PackOfferInterceptor implements AutoCloseable {
                     var ids = wirePackets.currentIds(context.pipeline(), connection);
                     if (ids != null) {
                         outbound = rewriteBytes(context, buffer, ids);
+                    } else if (lastOffer != null || !pending.isEmpty()) {
+                        stopTracking();
                     }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    stopTracking();
                     warn(e);
                 }
 
@@ -348,6 +324,13 @@ final class PackOfferInterceptor implements AutoCloseable {
                 if (outbound == null) {
                     promise.trySuccess();
                 } else {
+                    if (canTrack) {
+                        promise = promise.unvoid().addListener(result -> {
+                            if (!result.isSuccess()) {
+                                stopTracking();
+                            }
+                        });
+                    }
                     context.write(outbound, promise);
                 }
             }
@@ -357,11 +340,8 @@ final class PackOfferInterceptor implements AutoCloseable {
                 var input = buffer.duplicate();
                 int type = PackWirePackets.readVarInt(input);
                 if (type == ids.pop()) {
-                    if (input.readableBytes() == 1 && input.readUnsignedByte() == 0) {
-                        offered.clear();
-                    } else if (input.readableBytes() == 17 && input.readUnsignedByte() == 1) {
-                        offered.remove(PackWirePackets.readId(input));
-                    }
+                    // A removal can change precedence. Keep pending counts for replies already in flight.
+                    lastOffer = null;
                     return buffer;
                 }
                 if (type != ids.push()) {
@@ -373,21 +353,37 @@ final class PackOfferInterceptor implements AutoCloseable {
                 var url = PackWirePackets.readString(input, 32_767);
                 var hash = PackWirePackets.readString(input, 40);
                 if (input.readableBytes() < 2) {
+                    stopTracking();
                     return buffer;
                 }
-                var change = resolveOffer(id, url, hash);
-                if (change == null) {
-                    return buffer;
-                }
-                if (change == DROP) {
+                var listener = packetListener.invoke(connection);
+                var mirror = resolveOffer(url, hash, listener);
+                // An optional push with no prompt ends in two zero bytes. Treat other tails as opaque.
+                var offer = canTrack && mirror != null && input.readableBytes() == 2
+                        && input.getShort(input.readerIndex()) == 0 && hasNoStatusObligation(listener, id)
+                        ? new RepeatableOffer(id, listener, url, hash, mirror) : null;
+                boolean awaitingStatus = pending.containsKey(id);
+                if (offer != null && !awaitingStatus && offer.equals(lastOffer)) {
                     return null;
                 }
+                var outbound = mirror == null || mirror.matches(url, hash)
+                        ? buffer : replaceAddress(context, buffer, input, prefixLength, mirror);
+                if (canTrack) {
+                    // Replies only identify the UUID. An overlapping resend cannot establish which push loaded.
+                    lastOffer = awaitingStatus ? null : offer;
+                    pending.merge(id, 1, Integer::sum);
+                }
+                return outbound;
+            }
+
+            private ByteBuf replaceAddress(ChannelHandlerContext context, ByteBuf buffer, ByteBuf tail,
+                                           int prefixLength, OfferChange mirror) {
                 var output = context.alloc().buffer(buffer.readableBytes());
                 try {
                     output.writeBytes(buffer, buffer.readerIndex(), prefixLength);
-                    PackWirePackets.writeString(output, change.url());
-                    PackWirePackets.writeString(output, change.hash());
-                    output.writeBytes(input);
+                    PackWirePackets.writeString(output, mirror.url());
+                    PackWirePackets.writeString(output, mirror.hash());
+                    output.writeBytes(tail);
                     return output;
                 } catch (RuntimeException | Error e) {
                     output.release();
@@ -398,5 +394,11 @@ final class PackOfferInterceptor implements AutoCloseable {
     }
 
     private record OfferChange(String url, String hash) {
+        boolean matches(String url, String hash) {
+            return this.url.equals(url) && this.hash.equals(hash);
+        }
+    }
+
+    private record RepeatableOffer(UUID id, Object listener, String originalUrl, String originalHash, OfferChange mirror) {
     }
 }
