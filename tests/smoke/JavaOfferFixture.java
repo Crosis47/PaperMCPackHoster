@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.kyori.adventure.resource.ResourcePackInfo;
@@ -234,6 +235,10 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
             mark(player, String.valueOf(callbackStatus));
             return;
         }
+        if (operation.equals("mirror-race")) {
+            raceMirrorPublication(player, command[2], command[3]);
+            return;
+        }
         if (operation.equals("join-producers")) {
             sendJoinProducers(player);
             mark(player, "ok");
@@ -248,23 +253,44 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
             getServer().getScheduler().runTask(this, () -> mark(player, "ok"));
             return;
         }
-        var id = new UUID(0, Long.parseLong(command[2]));
+        if (operation.equals("small-repeat-bound")) {
+            var netty = channel(player);
+            netty.eventLoop().submit(() -> {
+                try {
+                    var handler = netty.pipeline().get("papermcpackhoster_pack_offers");
+                    var field = handler.getClass().getDeclaredField("repeats");
+                    field.setAccessible(true);
+                    var constructor = field.getType().getDeclaredConstructor(int.class);
+                    constructor.setAccessible(true);
+                    field.set(handler, constructor.newInstance(2));
+                } catch (ReflectiveOperationException error) {
+                    throw new AssertionError(error);
+                }
+            }).syncUninterruptibly();
+            mark(player, "ok");
+            return;
+        }
+        var id = operation.endsWith("-id") ? UUID.fromString(command[2]) : new UUID(0, Long.parseLong(command[2]));
         if (operation.equals("callback")) {
             callbackStatus = null;
             player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
                     .packs(ResourcePackInfo.resourcePackInfo(id, URI.create(ORIGIN), hash))
                     .replace(false).callback((pack, status, audience) -> {
-                        if (pack.equals(id) && audience.equals(player)) {
-                            callbackStatus = status;
+                        if (!getServer().isPrimaryThread() || !pack.equals(id) || !audience.equals(player)) {
+                            throw new AssertionError("Callback lost its original ID, audience or server thread");
                         }
+                        callbackStatus = status;
                     }).build());
             getServer().getScheduler().runTask(this, () -> mark(player, "ok"));
             return;
         }
         Packet<? super ClientGamePacketListener> packet = switch (operation) {
             case "push" -> push(id, Boolean.parseBoolean(command[3]), command[4], hash);
+            case "push-id" -> push(id, Boolean.parseBoolean(command[3]), command[4], hash);
+            case "replace-id" -> push(id, false, command[3], "f".repeat(40));
             case "unmatched" -> push(id, false, command[3], "f".repeat(40));
-            case "url" -> new ClientboundResourcePackPushPacket(id, command[3], "", false, Optional.empty());
+            case "url" -> new ClientboundResourcePackPushPacket(id, command[3],
+                    command.length == 5 ? command[4] : "", false, Optional.empty());
             case "pop" -> new ClientboundResourcePackPopPacket(Optional.of(id));
             case "clear" -> new ClientboundResourcePackPopPacket(Optional.empty());
             default -> throw new IllegalArgumentException(operation);
@@ -306,6 +332,53 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
             }
             default -> throw new IllegalArgumentException(mode);
         }
+    }
+
+    private void raceMirrorPublication(Player player, String firstUrl, String secondUrl) {
+        Thread.ofVirtual().start(() -> {
+            try {
+                var host = getServer().getPluginManager().getPlugin("PaperMCPackHoster");
+                var catalogField = host.getClass().getDeclaredField("catalog");
+                catalogField.setAccessible(true);
+                var catalog = catalogField.get(host);
+                var start = catalog.getClass().getDeclaredMethod("mirrorOnDemand", String.class, String.class);
+                var workers = catalog.getClass().getDeclaredField("importers");
+                start.setAccessible(true);
+                workers.setAccessible(true);
+                CompletableFuture<?> first;
+                CompletableFuture<?> second;
+                synchronized (catalog) {
+                    first = (CompletableFuture<?>) start.invoke(catalog, firstUrl, "");
+                    second = (CompletableFuture<?>) start.invoke(catalog, secondUrl, "");
+                    var active = (Iterable<?>) workers.get(catalog);
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1700);
+                    // Both downloads and ZIP validations must finish before either worker can publish.
+                    while (waitingToPublish(active) < 2) {
+                        if (System.nanoTime() >= deadline) {
+                            throw new AssertionError("Both verified downloads did not reach publication in time");
+                        }
+                        Thread.sleep(5);
+                    }
+                }
+                CompletableFuture.allOf(first, second).get(3, TimeUnit.SECONDS);
+                getServer().getScheduler().runTask(this, () -> mark(player, "race complete"));
+            } catch (Exception | AssertionError e) {
+                getLogger().warning("Controlled mirror publication failed: " + e.getClass().getSimpleName());
+                getServer().getScheduler().runTask(this, () -> mark(player, "race failed"));
+            }
+        });
+    }
+
+    private static int waitingToPublish(Iterable<?> workers) {
+        int waiting = 0;
+        for (var worker : workers) {
+            var thread = (Thread) worker;
+            if (thread.getState() == Thread.State.BLOCKED && java.util.Arrays.stream(thread.getStackTrace())
+                    .anyMatch(frame -> frame.getMethodName().equals("publishMirror"))) {
+                waiting++;
+            }
+        }
+        return waiting;
     }
 
     private void sendObject(Player player, Channel channel, Packet<?> packet) {

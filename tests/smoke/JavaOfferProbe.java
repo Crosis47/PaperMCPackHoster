@@ -1,6 +1,11 @@
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.geysermc.mcprotocollib.protocol.data.game.ResourcePackStatus.*;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -85,6 +90,9 @@ public final class JavaOfferProbe implements AutoCloseable {
                 probe.checkConfigOffer(args[2], SUCCESSFULLY_LOADED);
                 expectPush(probe.next(), OPENING, ORIGIN, "f".repeat(40), false, "join");
                 equal(null, probe.events.poll(400, TimeUnit.MILLISECONDS), "loaded configuration pack covers join");
+                probe.reply(OPENING, SUCCESSFULLY_LOADED);
+                probe.registerChannel();
+                probe.expectMirrorOffer(730, args[4], "", args[4], "");
             }
             try (var probe = new JavaOfferProbe(args)) {
                 probe.checkConfigOffer(args[2], FAILED_DOWNLOAD);
@@ -119,10 +127,14 @@ public final class JavaOfferProbe implements AutoCloseable {
             probe.join(args[2], FAILED_DOWNLOAD);
             probe.reply(OPENING, FAILED_DOWNLOAD);
             equal(List.of(), probe.request("object", "callback 190", "ok"), "late callback shares pending host offer");
+            probe.retryHost("object", false, true, "retry");
+            probe.reply(probe.hostId, DISCARDED);
+            equal(List.of(), probe.request("object", "status", "null"), "superseded retry does not settle the producer");
             probe.reply(probe.hostId, ACCEPTED);
             equal(List.of(), probe.request("object", "status", "ACCEPTED"), "real acceptance reaches late owner");
             probe.reply(probe.hostId, SUCCESSFULLY_LOADED);
             equal(List.of(), probe.request("object", "status", "SUCCESSFULLY_LOADED"), "real success reaches late owner");
+            probe.retryHost("encoded", true, true, "-");
             equal(List.of(), probe.request("object", "callback 191", "ok"), "already loaded host offer is shared");
             equal(List.of(), probe.request("object", "status", "SUCCESSFULLY_LOADED"), "late owner receives prior success");
             equal(List.of(), probe.request("object", "pop 191", "ok"), "one producer can remove its share");
@@ -148,9 +160,27 @@ public final class JavaOfferProbe implements AutoCloseable {
             expectPush(only(probe.request("fallback-bundle", "unmatched 601 untouched", "ok")),
                     id(601), ORIGIN, false, "untouched");
         }
+        try (var probe = new JavaOfferProbe(args)) {
+            probe.checkSharedReplacement(args[2]);
+        }
+        try (var probe = new JavaOfferProbe(args)) {
+            probe.checkRepeatBound(args[2]);
+        }
+        try (var probe = new JavaOfferProbe(args)) {
+            probe.join(args[2], SUCCESSFULLY_LOADED);
+            probe.clearForRepeatTracking();
+            probe.push("encoded", 803, false, "-");
+            probe.reply(id(803), SUCCESSFULLY_LOADED);
+            equal(List.of(), probe.request("encoded", "push 803 false -", probe.rawMarker),
+                    "reconnect starts with fresh repeat history");
+        }
         for (var failure : List.of(DECLINED, FAILED_DOWNLOAD, FAILED_RELOAD)) {
             try (var probe = new JavaOfferProbe(args)) {
                 probe.join(args[2], SUCCESSFULLY_LOADED);
+                if (failure == FAILED_DOWNLOAD) {
+                    probe.retryHost("bundle", false, true, "retry");
+                    probe.reply(probe.hostId, DISCARDED);
+                }
                 probe.reply(probe.hostId, failure);
                 var disconnect = (DisconnectedEvent) probe.next();
                 var expected = switch (failure) {
@@ -189,6 +219,53 @@ public final class JavaOfferProbe implements AutoCloseable {
             probe.reply(OPENING, SUCCESSFULLY_LOADED);
         }
         System.out.println("PASS Java pack lifecycle with " + args[3] + " encoded writes and simulated Via marker");
+    }
+
+    private void retryHost(String mode, boolean requestedRequired, boolean effectiveRequired, String prompt) throws Exception {
+        expectPush(only(request(mode, "push-id " + hostId + " " + requestedRequired + " " + prompt,
+                mode.equals("encoded") ? rawMarker : "ok")), hostId, hosted, effectiveRequired, prompt);
+    }
+
+    private void checkSharedReplacement(String configUrl) throws Exception {
+        join(configUrl, SUCCESSFULLY_LOADED);
+        equal(List.of(), request("object", "callback 192", "ok"), "producer shares pending host offer");
+        expectPush(only(request("object", "replace-id " + hostId + " unrelated", "ok")),
+                hostId, ORIGIN, false, "unrelated");
+        reply(hostId, SUCCESSFULLY_LOADED);
+        equal(List.of(), request("object", "status", "DISCARDED"), "replacement cannot settle the producer as loaded");
+        var removal = request("encoded", "pop 192", rawMarker);
+        equal(false, removal.contains(new ClientboundResourcePackPopPacket(hostId)),
+                "old producer cannot remove the unrelated replacement");
+        equal(new ClientboundResourcePackPopPacket(hostId),
+                only(request("object", "pop-id " + hostId, "ok")), "physical owner can remove the replacement");
+    }
+
+    private void checkRepeatBound(String configUrl) throws Exception {
+        join(configUrl, SUCCESSFULLY_LOADED);
+        clearForRepeatTracking();
+        equal(List.of(), request("object", "small-repeat-bound", "ok"), "install two-slot repeat tracker");
+        push("encoded", 801, false, "-");
+        expectPush(only(request("encoded", "unmatched 802 untouched", rawMarker)), id(802), ORIGIN, false, "untouched");
+        equal(new ClientboundResourcePackPopPacket(id(802)), only(request("encoded", "pop 802", rawMarker)),
+                "a pending pop cannot erase the reply still in flight");
+        push("encoded", 803, false, "-");
+        reply(id(803), SUCCESSFULLY_LOADED);
+        push("encoded", 803, false, "-");
+        push("encoded", 804, false, "-");
+        reply(id(804), SUCCESSFULLY_LOADED);
+        push("encoded", 804, false, "-");
+
+        clearForRepeatTracking();
+        push("encoded", 805, false, "-");
+        reply(id(805), SUCCESSFULLY_LOADED);
+        equal(List.of(), request("encoded", "push 805 false -", rawMarker), "pop-all recovers for a fresh UUID");
+        push("encoded", 803, false, "-");
+        reply(id(803), SUCCESSFULLY_LOADED);
+        push("encoded", 803, false, "-");
+    }
+
+    private void clearForRepeatTracking() throws Exception {
+        equal(new ClientboundResourcePackPopPacket((UUID) null), only(request("encoded", "clear 0", rawMarker)), "pop-all");
     }
 
     private void checkJoinHandoff(String configUrl, String secondUrl, String name) throws Exception {
@@ -319,16 +396,58 @@ public final class JavaOfferProbe implements AutoCloseable {
             reply(OPENING, SUCCESSFULLY_LOADED);
             reply(hostId, SUCCESSFULLY_LOADED);
         }
-        session.send(new ServerboundCustomPayloadPacket(Key.key("minecraft:register"), CHANNEL.asString().getBytes(UTF_8)));
-        for (int i = 5; i < args.length; i += 3) {
-            if (args[i].equals("disable")) {
-                equal(List.of(), request("object", "disable", "disabled"), "disable acknowledgement");
-                return;
+        registerChannel();
+        for (int i = 5; i < args.length;) {
+            switch (args[i++]) {
+                case "offer" -> {
+                    expectMirrorOffer(700 + i, args[i], args[i + 1], args[i + 2], args[i + 3]);
+                    i += 4;
+                }
+                case "get" -> equal(200, httpStatus(args[i++]), "loopback fixture update");
+                case "ready" -> {
+                    String url = args[i++];
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                    while (httpStatus(url) != 200) {
+                        equal(true, System.nanoTime() < deadline, "mirror ready while the same client stays connected");
+                        Thread.sleep(25);
+                    }
+                    equal(null, events.poll(600, TimeUnit.MILLISECONDS), "mirror readiness did not reoffer the pack");
+                }
+                case "race" -> {
+                    String first = args[i];
+                    String second = args[i + 1];
+                    equal(List.of(), request("object", "mirror-race " + first + " " + second, "race complete"),
+                            "controlled publication did not issue a pack offer");
+                    int firstStatus = httpStatus(args[i + 2]);
+                    int secondStatus = httpStatus(args[i + 3]);
+                    equal(true, (firstStatus == 200 && secondStatus == 404) || (firstStatus == 404 && secondStatus == 200),
+                            "exactly one canonical route");
+                    String canonical = args[i + (firstStatus == 200 ? 2 : 3)];
+                    expectMirrorOffer(700 + i, first, "", canonical, args[i + 4]);
+                    expectMirrorOffer(800 + i, second, "", canonical, args[i + 4]);
+                    i += 5;
+                }
+                case "disable" -> equal(List.of(), request("object", "disable", "disabled"), "disable acknowledgement");
+                default -> throw new AssertionError("Unknown mirror probe action");
             }
-            var id = id(700 + i);
-            expectPush(only(request("object", "url " + (700 + i) + " " + args[i], "ok")), id, args[i + 1],
-                    args[i + 2], false, "-");
-            reply(id, SUCCESSFULLY_LOADED);
+        }
+    }
+
+    private void registerChannel() {
+        session.send(new ServerboundCustomPayloadPacket(Key.key("minecraft:register"), CHANNEL.asString().getBytes(UTF_8)));
+    }
+
+    private void expectMirrorOffer(long number, String url, String hash, String expectedUrl, String expectedHash)
+            throws Exception {
+        var command = "url " + number + " " + url + (hash.isEmpty() ? "" : " " + hash);
+        expectPush(only(request("object", command, "ok")), id(number), expectedUrl, expectedHash, false, "-");
+        reply(id(number), SUCCESSFULLY_LOADED);
+    }
+
+    private static int httpStatus(String url) throws Exception {
+        try (var client = HttpClient.newHttpClient()) {
+            var request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(2)).build();
+            return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
         }
     }
 

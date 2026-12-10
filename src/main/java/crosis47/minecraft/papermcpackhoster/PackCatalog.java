@@ -66,6 +66,8 @@ final class PackCatalog implements AutoCloseable {
     private final Logger logger;
     private final String prefix;
     private final boolean onDemand;
+    private final Set<URI> demandUrls;
+    private final Set<URI> pinnedDemandUrls = new HashSet<>();
     private final Set<Thread> importers = new HashSet<>();
     private final Map<MirrorKey, CompletableFuture<Void>> demandJobs = new HashMap<>();
     private final LinkedHashMap<MirrorKey, Long> recentFailures = new LinkedHashMap<>();
@@ -75,10 +77,20 @@ final class PackCatalog implements AutoCloseable {
     private volatile boolean stopping;
     private boolean closeRequested;
 
-    PackCatalog(Logger logger, String prefix, boolean onDemand) throws IOException {
+    PackCatalog(Logger logger, String prefix, boolean onDemand, List<String> demandUrls) throws IOException {
         this.logger = logger;
         this.prefix = prefix;
         this.onDemand = onDemand;
+        var trusted = new HashSet<URI>();
+        for (var value : demandUrls) {
+            var url = packUrl(value);
+            if (url != null && url.getRawQuery() == null && value.length() <= 8192) {
+                trusted.add(url);
+            } else {
+                logger.warning("Ignoring an on-demand-url-only-packs entry without a direct HTTP(S) URL free of queries.");
+            }
+        }
+        this.demandUrls = Set.copyOf(trusted);
         snapshots = Files.createTempDirectory("papermc-pack-hoster-");
     }
 
@@ -98,10 +110,16 @@ final class PackCatalog implements AutoCloseable {
         if (stopping) {
             return null;
         }
-        var current = index;
         if (!hash.isEmpty()) {
-            return current.hashes().get(hash);
+            if (!demandUrls.isEmpty() && originalUrl.length() <= 8192) {
+                var url = packUrl(originalUrl);
+                if (url != null && demandUrls.contains(url)) {
+                    rememberPinnedUrl(url);
+                }
+            }
+            return index.hashes().get(hash);
         }
+        var current = index;
         if (!current.urls().isEmpty()) {
             var url = packUrl(originalUrl);
             if (url != null) {
@@ -109,6 +127,16 @@ final class PackCatalog implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private synchronized void rememberPinnedUrl(URI url) {
+        if (startupUrls.contains(url) || !pinnedDemandUrls.add(url) || !index.urls().containsKey(url)) {
+            return;
+        }
+        // Revoke the URL-only answer while leaving its immutable download route and hash intact.
+        var urls = new LinkedHashMap<>(index.urls());
+        urls.remove(url);
+        index = new HostedIndex(index.routes(), index.hashes(), Map.copyOf(urls));
     }
 
     List<HostedPack> discover(Plugin host) {
@@ -173,7 +201,8 @@ final class PackCatalog implements AutoCloseable {
             return null;
         }
         var url = packUrl(originalUrl);
-        if (url == null || startupUrls.contains(url)) {
+        if (url == null || startupUrls.contains(url)
+                || (hash.isEmpty() && (!demandUrls.contains(url) || pinnedDemandUrls.contains(url)))) {
             return null;
         }
         var key = new MirrorKey(url, hash);
@@ -212,7 +241,7 @@ final class PackCatalog implements AutoCloseable {
             interruptAtDeadline(done, deadline);
             var client = mirrorClient();
             try {
-                published = importPack(client, key.url(), key.hash(), deadline, MAX_DEMAND_BYTES);
+                published = importPack(client, key.url(), key.hash(), deadline, true);
             } finally {
                 client.shutdownNow();
             }
@@ -266,7 +295,7 @@ final class PackCatalog implements AutoCloseable {
                     if (worker.isInterrupted() || expired(deadline)) {
                         break;
                     }
-                    importPack(client, entry.getKey(), entry.getValue(), deadline, MAX_DOWNLOAD_BYTES);
+                    importPack(client, entry.getKey(), entry.getValue(), deadline, false);
                 }
             } finally {
                 client.shutdownNow();
@@ -281,19 +310,17 @@ final class PackCatalog implements AutoCloseable {
         }
     }
 
-    private boolean importPack(HttpClient client, URI url, String hash, long deadline, long maxBytes) {
+    private boolean importPack(HttpClient client, URI url, String hash, long deadline, boolean demand) {
         HostedPack downloaded = null;
         try {
-            var pack = index.hashes().get(hash);
-            if (pack == null) {
-                downloaded = download(client, url, hash, deadline, maxBytes);
-                pack = index.hashes().getOrDefault(downloaded.sha1(), downloaded);
-                if (pack != downloaded && Files.mismatch(pack.snapshot(), downloaded.snapshot()) != -1) {
-                    throw new IOException("A hosted archive with the same SHA-1 contains different bytes.");
-                }
+            if (index.hashes().containsKey(hash)) {
+                // A known pin can use the existing route without making any claim about the URL.
+                return false;
             }
-            if (publishMirror(url, pack, deadline)) {
-                if (pack == downloaded) {
+            downloaded = download(client, url, hash, deadline, demand);
+            var canonical = publishMirror(hash.isEmpty() ? url : null, downloaded, deadline, demand);
+            if (canonical != null) {
+                if (canonical == downloaded) {
                     downloaded = null; // The listener now owns this snapshot until shutdown.
                 }
                 logger.info("Mirroring Java pack from " + url.getHost() + ".");
@@ -318,21 +345,50 @@ final class PackCatalog implements AutoCloseable {
         return false;
     }
 
-    private synchronized boolean publishMirror(URI url, HostedPack pack, long deadline) {
-        var current = index;
-        var canonical = current.hashes().get(pack.sha1());
-        if (stopping || Thread.currentThread().isInterrupted() || expired(deadline)
-                || (canonical != null && canonical != pack)) {
-            return false;
+    private HostedPack publishMirror(URI url, HostedPack pack, long deadline, boolean demand) throws IOException {
+        var compared = pack;
+        while (true) {
+            HostedPack canonical;
+            synchronized (this) {
+                if (mirrorCancelled(deadline) || (demand && url != null && pinnedDemandUrls.contains(url))) {
+                    return null;
+                }
+                var current = index;
+                canonical = current.hashes().getOrDefault(pack.sha1(), pack);
+                if (canonical == compared) {
+                    var routes = current.routes();
+                    var hashes = current.hashes();
+                    var urls = current.urls();
+                    if (canonical == pack) {
+                        var newRoutes = new LinkedHashMap<>(routes);
+                        newRoutes.put(prefix + pack.downloadPath(), pack);
+                        routes = Map.copyOf(newRoutes);
+                        var newHashes = new LinkedHashMap<>(hashes);
+                        newHashes.put(pack.sha1(), pack);
+                        hashes = Map.copyOf(newHashes);
+                    }
+                    if (url != null && !urls.containsKey(url)) {
+                        var newUrls = new LinkedHashMap<>(urls);
+                        newUrls.put(url, canonical);
+                        urls = Map.copyOf(newUrls);
+                    }
+                    if (mirrorCancelled(deadline)) {
+                        return null;
+                    }
+                    index = new HostedIndex(routes, hashes, urls);
+                    return canonical;
+                }
+            }
+            // A worker may have installed this hash while we downloaded. Compare outside the lock.
+            if (Files.mismatch(canonical.snapshot(), pack.snapshot()) != -1) {
+                throw new IOException("A hosted archive with the same SHA-1 contains different bytes.");
+            }
+            compared = canonical;
         }
-        var routes = new LinkedHashMap<>(current.routes());
-        routes.put(prefix + pack.downloadPath(), pack);
-        var hashes = new LinkedHashMap<>(current.hashes());
-        hashes.put(pack.sha1(), pack);
-        var urls = new LinkedHashMap<>(current.urls());
-        urls.put(url, pack);
-        index = new HostedIndex(Map.copyOf(routes), Map.copyOf(hashes), Map.copyOf(urls));
-        return true;
+    }
+
+    private boolean mirrorCancelled(long deadline) {
+        return stopping || Thread.currentThread().isInterrupted() || expired(deadline);
     }
 
     private static boolean expired(long deadline) {
@@ -352,13 +408,14 @@ final class PackCatalog implements AutoCloseable {
         return null;
     }
 
-    private HostedPack download(HttpClient client, URI url, String expectedHash, long deadline, long maxBytes)
+    private HostedPack download(HttpClient client, URI url, String expectedHash, long deadline, boolean demand)
             throws IOException, InterruptedException {
         var snapshot = Files.createTempFile(snapshots, "remote-", ".zip");
         var fingerprint = sha1();
         boolean captured = false;
         try {
-            copyDownload(client, url, snapshot, fingerprint, deadline, maxBytes);
+            copyDownload(client, url, snapshot, fingerprint, deadline, demand ? MAX_DEMAND_BYTES : MAX_DOWNLOAD_BYTES,
+                    demand && expectedHash.isEmpty());
             var hash = HexFormat.of().formatHex(fingerprint.digest());
             if ((!expectedHash.isEmpty() && !hash.equals(expectedHash)) || !isJavaPack(snapshot)) {
                 throw new IOException("The pack hash or metadata did not match.");
@@ -376,7 +433,8 @@ final class PackCatalog implements AutoCloseable {
     }
 
     private static void copyDownload(HttpClient client, URI url, Path snapshot, MessageDigest fingerprint,
-                                     long deadline, long maxBytes) throws IOException, InterruptedException {
+                                     long deadline, long maxBytes, boolean urlOnlyDemand)
+            throws IOException, InterruptedException {
         long started = System.nanoTime();
         long timeout = Math.min(HEADER_TIMEOUT.toNanos(), deadline - started);
         if (timeout <= 0) {
@@ -409,7 +467,8 @@ final class PackCatalog implements AutoCloseable {
         // Java 25's streaming body closes its subscription when a blocked read is interrupted.
         try (var input = response.body()) {
             if (response.statusCode() != 200
-                    || response.headers().firstValueAsLong("Content-Length").orElse(-1) > maxBytes) {
+                    || response.headers().firstValueAsLong("Content-Length").orElse(-1) > maxBytes
+                    || (urlOnlyDemand && variesByRequest(response))) {
                 throw new IOException("The pack URL did not return an acceptable download.");
             }
             try (var output = new DigestOutputStream(Files.newOutputStream(snapshot), fingerprint)) {
@@ -425,6 +484,17 @@ final class PackCatalog implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private static boolean variesByRequest(HttpResponse<?> response) {
+        var headers = response.headers();
+        if (headers.firstValue("Vary").isPresent() || headers.firstValue("Set-Cookie").isPresent()) {
+            return true;
+        }
+        return headers.allValues("Cache-Control").stream().flatMap(value -> Arrays.stream(value.split(",")))
+                .map(directive -> directive.split("=", 2)[0].strip().toLowerCase(Locale.ROOT))
+                .anyMatch(directive -> directive.equals("private") || directive.equals("no-store")
+                        || directive.equals("no-cache"));
     }
 
     static List<PackSource> sources(Plugin host) {

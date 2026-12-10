@@ -22,8 +22,8 @@ Paperclip's cache with the server bundle SHA-256 declared in the supplied Paper
 JAR. Without it, Paperclip downloads that bundle. Geyser can download its runtime
 assets on a fresh start.
 
-Add `--java-offers` to the command above to run the Java offer regression on two
-Paper-only servers, with compression threshold 1 and with compression disabled.
+Add `--java-offers` to the command above to run the Java offer regression on
+disposable Paper-only servers, with compression threshold 1 and with compression disabled.
 The Java probe uses the protocol client bundled in `--geyser`; the Geyser plugin
 is only installed in Bedrock mode. Use `--mode paper --java-offers` to run the
 Java offer cases without Floodgate or the Bedrock probe.
@@ -54,9 +54,15 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
   with the rewritten offers after validation. They measure header and batch
   cancellation, check duplicate URL and ZIP handling, hash mismatch, HTTP
   failure, redirect and size rejection, and disable the host plugin during a
-  remote-only transfer to check transport and snapshot cleanup. An unfamiliar
-  play-phase URL is mirrored once and served byte for byte, while a stalled
-  on-demand origin leaves the original offer intact.
+  remote-only transfer to check transport and snapshot cleanup. The same client
+  stays connected during validation to detect an unsolicited reoffer. The
+  default mode leaves unfamiliar pinned and URL-only offers at their origins.
+  Opt-in cases verify the source list, query and personalization exclusions,
+  a version change after a pinned offer, and a pin retiring an existing URL-only
+  match while its HTTP route still serves the same bytes. A publication barrier
+  holds two validated downloads before either can install a route. Both URLs
+  must resolve to one byte-exact route and one snapshot. A stalled on-demand
+  origin leaves the original offer intact and its partial snapshot is removed.
 - The Geyser fixture checks the exact eligible UUIDs, precedence for the
   Geyser-native duplicate, uppercase and nested archives, an unpacked pack and
   the `.key` sidecar. A behavior pack and a malformed archive are included as
@@ -69,7 +75,9 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
   checks real Adventure callback delivery, host kick reasons, and terminal
   configuration progress for the `server.properties` pack, including mirroring
   its exact URL when the configured SHA-1 is blank. A configuration pack that
-  is also exported locally covers the join offer after a successful load.
+  is also exported locally covers the join offer after a successful load. A
+  known startup pin reuses those bytes without fetching the origin or creating
+  a match for a later URL-only offer.
 - A next-tick optional plugin offer with the same bytes becomes the single
   required join offer. The probe verifies that the plugin keeps its ID,
   prompt and callback, the host enforces a failed required download, and a
@@ -77,8 +85,9 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
   Late matching offers share the host's physical offer. The probe verifies
   relayed acceptance and success, success replay for an already loaded
   pack, and physical removal only after the last owner removes its offer.
-  A connection that exposes its channel through a wrapper still uses its
-  original pack tracking state.
+  Both compression settings exercise two producers on a wrapped connection
+  and verify one physical required offer per eligible archive and real callbacks
+  for both producers.
 - The Java fixture covers the object fallback with a simulated ViaVersion
   pipeline marker. A client on a different protocol version is outside this
   smoke run.

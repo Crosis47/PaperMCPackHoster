@@ -16,6 +16,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -41,6 +42,8 @@ final class PackOfferInterceptor implements AutoCloseable {
     private static final String HANDLER = "papermcpackhoster_pack_offers";
     private static final String WIRE_HANDLER = "papermcpackhoster_wire_packs";
     private static final int MAX_JOIN_OFFERS = 128;
+    private static final int MAX_PENDING_REPEATS = 128;
+    private static final int HISTORY_BUCKETS = 4096;
 
     private final PaperMCPackHoster host;
     private final BiFunction<InetSocketAddress, PackCatalog.HostedPack, URI> downloadUrl;
@@ -66,6 +69,7 @@ final class PackOfferInterceptor implements AutoCloseable {
     private final Method statusId;
     private final Method statusAction;
     private final Method statusTerminal;
+    private final Object discardedAction;
     private final Class<?> bundlePacket;
     private final Constructor<?> newBundle;
     private final Method bundleContents;
@@ -127,6 +131,7 @@ final class PackOfferInterceptor implements AutoCloseable {
         statusAction = statusPacket.getMethod("action");
         newStatus = statusPacket.getConstructor(UUID.class, statusAction.getReturnType());
         statusTerminal = statusAction.getReturnType().getMethod("isTerminal");
+        discardedAction = statusAction.getReturnType().getField("DISCARDED").get(null);
         bundlePacket = loader.loadClass("net.minecraft.network.protocol.game.ClientboundBundlePacket");
         newBundle = bundlePacket.getConstructor(Iterable.class);
         bundleContents = bundlePacket.getMethod("subPackets");
@@ -232,14 +237,14 @@ final class PackOfferInterceptor implements AutoCloseable {
     private final class ConnectionOffers extends ChannelDuplexHandler {
         private final Object connection;
         private final Channel channel;
-        private final Map<UUID, Integer> pending = new HashMap<>();
+        private final RepeatOffers repeats = new RepeatOffers(MAX_PENDING_REPEATS);
         private final WireOffers wire = new WireOffers();
         private final DeferredPackWrites objectWrites = new DeferredPackWrites();
         private final DeferredPackWrites wireWrites = new DeferredPackWrites();
-        private final Map<UUID, SharedPack> physicalPacks = new HashMap<>();
+        private final Map<UUID, PhysicalOffer> physicalOffers = new HashMap<>();
         private final Map<UUID, SharedPack> sharedByHostId = new HashMap<>();
         private final Map<UUID, SharedPack> aliases = new HashMap<>();
-        private final Set<UUID> physicalOfferIds = new HashSet<>();
+        private final BitSet uncertainPhysicalIds = new BitSet();
         private boolean sharingComplete = true;
         private Map<UUID, JoinOffer> joinOffers = joinPackHashes.isEmpty() ? null : new LinkedHashMap<>();
         // A null value marks a reused, removed or otherwise ineligible ID.
@@ -247,8 +252,6 @@ final class PackOfferInterceptor implements AutoCloseable {
         private final Set<String> committedJoinPacks = new HashSet<>();
         private final Set<UUID> delegatedRequired = new HashSet<>();
         private Player joinedPlayer;
-        private RepeatableOffer lastOffer;
-        private boolean canTrack = true;
         private boolean bedrock;
 
         private ConnectionOffers(Object connection, Channel channel) {
@@ -339,7 +342,7 @@ final class PackOfferInterceptor implements AutoCloseable {
         private ChannelPromise watchWrite(ChannelPromise promise) {
             return promise.unvoid().addListener(result -> {
                 if (!result.isSuccess()) {
-                    stopTracking();
+                    repeats.stop();
                     joinOffers = null;
                     equivalentOffers = null;
                     sharingComplete = false;
@@ -409,14 +412,14 @@ final class PackOfferInterceptor implements AutoCloseable {
                             && (context.pipeline().context(wire) == null
                             || wirePackets.currentIds(context.pipeline(), connection) == null)) {
                         // Encoded writes on this connection can bypass inspection, so the stack is unknown.
-                        stopTracking();
+                        repeats.stop();
                         outbound = bundle ? rewriteBundle(context, packet) : rewrite(context, packet);
                         if ((joinOffers != null || equivalentOffers != null) && (!bundle || outbound != packet)) {
                             promise = watchWrite(promise);
                         }
                     }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-                    stopTracking();
+                    repeats.stop();
                     joinOffers = null;
                     equivalentOffers = null;
                     warn(e);
@@ -452,11 +455,8 @@ final class PackOfferInterceptor implements AutoCloseable {
         private Object rewrite(ChannelHandlerContext context, Object packet) throws ReflectiveOperationException {
             if (popPacket.isInstance(packet)) {
                 var id = (UUID) ((Optional<?>) popId.invoke(packet)).orElse(null);
-                removeOffer(id);
-                if (id == null) {
-                    clearSharedPacks();
-                } else {
-                    var wireId = removeSharedOffer(id);
+                var wireId = popOffer(id);
+                if (id != null) {
                     if (wireId == null) {
                         return null;
                     }
@@ -474,18 +474,17 @@ final class PackOfferInterceptor implements AutoCloseable {
             var mirror = resolveOffer(url, hash, listener);
             var id = (UUID) pushId.invoke(packet);
             var offerRequired = (boolean) pushRequired.invoke(packet);
-            if (shareOffer(id, mirror, offerRequired, listener)) {
+            var write = prepareOffer(id, mirror, offerRequired, listener);
+            if (write == null) {
                 return null;
             }
-            var effectiveRequired = recordOffer(id, mirror, offerRequired, listener);
-            var orphan = trackPhysicalOffer(id, mirror, effectiveRequired, listener);
-            if (orphan != null) {
-                context.write(newPop.newInstance(Optional.of(orphan)), context.voidPromise());
+            if (write.orphan() != null) {
+                context.write(newPop.newInstance(Optional.of(write.orphan())), context.voidPromise());
             }
-            if (mirror == null || (mirror.matches(url, hash) && effectiveRequired == offerRequired)) {
+            if (mirror == null || (mirror.matches(url, hash) && write.required() == offerRequired)) {
                 return packet;
             }
-            return newPush.newInstance(id, mirror.url(), mirror.hash(), effectiveRequired, pushPrompt.invoke(packet));
+            return newPush.newInstance(id, mirror.url(), mirror.hash(), write.required(), pushPrompt.invoke(packet));
         }
 
         private OfferChange resolveOffer(String originalUrl, String originalHash, Object listener)
@@ -499,7 +498,7 @@ final class PackOfferInterceptor implements AutoCloseable {
             if (commonListener.isInstance(listener) && BedrockPlayerDetector.isBedrockPlayer(host.getServer(),
                     (UUID) profileId.invoke(profile.invoke(listener)))) {
                 bedrock = true;
-                stopTracking();
+                repeats.stop();
                 joinOffers = null;
                 equivalentOffers = null;
                 return null;
@@ -527,7 +526,8 @@ final class PackOfferInterceptor implements AutoCloseable {
                 return true;
             }
             var shared = sharedByHostId.get(mirror.packId());
-            if (id.equals(serverPackId) || !sharingComplete || physicalOfferIds.contains(id)
+            if (id.equals(serverPackId) || !sharingComplete || physicalOffers.containsKey(id)
+                    || uncertainPhysicalIds.get(historyBucket(id))
                     || shared == null || shared.failed || (!hostOffer && !shared.id.equals(mirror.packId()))
                     || (offerRequired && !shared.required && !shared.loaded)
                     || aliases.size() >= MAX_JOIN_OFFERS
@@ -543,6 +543,9 @@ final class PackOfferInterceptor implements AutoCloseable {
                 replay.add(newStatus.newInstance(id, action));
             }
             shared.aliases.add(id);
+            if (!shared.loaded) {
+                shared.waitingAliases.put(id, offerRequired);
+            }
             aliases.put(id, shared);
             if (debugOffers) {
                 trace("shares " + id + " with client pack " + shared.id + " for " + mirror.hash());
@@ -603,76 +606,140 @@ final class PackOfferInterceptor implements AutoCloseable {
             return false;
         }
 
-        private UUID trackPhysicalOffer(UUID id, OfferChange mirror, boolean offerRequired, Object listener) {
+        private OfferWrite prepareOffer(UUID id, OfferChange mirror, boolean offerRequired, Object listener)
+                throws ReflectiveOperationException {
+            if (shareOffer(id, mirror, offerRequired, listener)) {
+                return null;
+            }
             if (!playListener.isInstance(listener)) {
-                return null;
+                return new OfferWrite(recordOffer(id, mirror, offerRequired, listener), null);
             }
-            if (physicalOfferIds.size() < MAX_JOIN_OFFERS) {
-                physicalOfferIds.add(id);
-            } else if (!physicalOfferIds.contains(id)) {
-                sharingComplete = false;
-            }
-            var previous = physicalPacks.get(id);
-            if (previous != null) {
-                discardSharedPack(previous);
-                return null;
-            }
-            var orphan = aliases.containsKey(id) ? removeSharedOffer(id) : null;
-            if (mirror != null && !id.equals(serverPackId) && joinPackHashes.contains(mirror.hash())
-                    && physicalPacks.size() < MAX_JOIN_OFFERS) {
-                var candidate = new SharedPack(id, mirror.packId(), offerRequired);
-                physicalPacks.put(id, candidate);
-                sharedByHostId.compute(mirror.packId(), (packId, current) ->
-                        current == null || current.failed || id.equals(packId) ? candidate : current);
-                if (debugOffers) {
-                    trace("sends client pack " + id + " for " + mirror.hash() + " (host ID "
-                            + mirror.packId() + ", required " + offerRequired + ")");
+            var physical = physicalOffers.get(id);
+            var previous = physical == null ? null : physical.shared;
+            var retry = previous != null && previous.offer.equals(mirror) ? previous : null;
+            // Statuses carry no generation. An outstanding reply from different bytes cannot
+            // satisfy the new layer's aliases or count toward join coverage.
+            boolean ambiguous = retry == null && (uncertainPhysicalIds.get(historyBucket(id))
+                    || (physical != null && physical.pending != 0));
+            boolean effectiveRequired = offerRequired;
+            if (ambiguous) {
+                forgetJoinOffer(id);
+                if (equivalentOffers != null) {
+                    equivalentOffers.replace(id, null);
                 }
+            } else if (retry == null || retry.failed) {
+                effectiveRequired = recordOffer(id, mirror, offerRequired, listener);
+            } else if (!retry.loaded && !effectiveRequired) {
+                effectiveRequired = retry.waitingAliases.containsValue(true) || delegatedRequired.contains(id)
+                        || (required && (joinOffers != null && joinOffers.containsKey(id)
+                        || ((Map<?, ?>) callbacks.get(listener)).get(id) instanceof PaperMCPackHoster.JoinPackCallback));
+            }
+            return new OfferWrite(effectiveRequired,
+                    trackPhysicalOffer(id, physical, retry, mirror, effectiveRequired, ambiguous));
+        }
+
+        private UUID trackPhysicalOffer(UUID id, PhysicalOffer physical, SharedPack retry, OfferChange mirror,
+                                        boolean offerRequired, boolean ambiguous) throws ReflectiveOperationException {
+            var orphan = aliases.containsKey(id) ? removeSharedOffer(id) : null;
+            if (physical == null) {
+                if (physicalOffers.size() == MAX_JOIN_OFFERS) {
+                    sharingComplete = false;
+                    uncertainPhysicalIds.set(historyBucket(id));
+                    return orphan;
+                }
+                physical = new PhysicalOffer();
+                physicalOffers.put(id, physical);
+            }
+            if (retry != null) {
+                retry.originalOwner = true;
+                retry.required = offerRequired;
+                if (retry.failed && physical.pending == 0) {
+                    retry.failed = false;
+                    retry.actions.clear();
+                }
+            } else {
+                if (physical.shared != null) {
+                    discardSharedPack(physical.shared, true);
+                    physical.shared = null;
+                }
+                if (!ambiguous && mirror != null && !id.equals(serverPackId) && joinPackHashes.contains(mirror.hash())) {
+                    var candidate = new SharedPack(id, mirror, offerRequired);
+                    physical.shared = candidate;
+                    sharedByHostId.compute(mirror.packId(), (packId, current) ->
+                            current == null || current.failed || id.equals(packId) ? candidate : current);
+                    if (debugOffers) {
+                        trace("sends client pack " + id + " for " + mirror.hash() + " (host ID "
+                                + mirror.packId() + ", required " + offerRequired + ")");
+                    }
+                }
+            }
+            physical.active = true;
+            if (physical.pending < Integer.MAX_VALUE) {
+                physical.pending++;
             }
             return orphan;
         }
 
-        private UUID removeSharedOffer(UUID id) {
+        private UUID popOffer(UUID id) throws ReflectiveOperationException {
+            removeOffer(id);
+            repeats.pop(id);
+            if (id == null) {
+                clearSharedPacks();
+                return null;
+            }
+            return removeSharedOffer(id);
+        }
+
+        private UUID removeSharedOffer(UUID id) throws ReflectiveOperationException {
             var shared = aliases.remove(id);
             if (shared != null) {
                 shared.aliases.remove(id);
+                shared.waitingAliases.remove(id);
                 if (shared.originalOwner || !shared.aliases.isEmpty()) {
                     return null;
                 }
-                discardSharedPack(shared);
-                physicalOfferIds.remove(shared.id);
-                return shared.id;
+                id = shared.id;
             }
-            shared = physicalPacks.get(id);
-            if (shared != null) {
-                if (!shared.aliases.isEmpty()) {
-                    shared.originalOwner = false;
-                    return null;
+            var physical = physicalOffers.get(id);
+            if (physical != null) {
+                shared = physical.shared;
+                if (shared != null) {
+                    if (!shared.aliases.isEmpty()) {
+                        shared.originalOwner = false;
+                        return null;
+                    }
+                    discardSharedPack(shared, false);
+                    physical.shared = null;
                 }
-                discardSharedPack(shared);
+                physical.active = false;
+                if (physical.pending == 0) {
+                    physicalOffers.remove(id);
+                }
             }
-            physicalOfferIds.remove(id);
             return id;
         }
 
-        private void discardSharedPack(SharedPack shared) {
-            physicalPacks.remove(shared.id);
-            sharedByHostId.remove(shared.hostId, shared);
-            shared.aliases.forEach(aliases::remove);
+        private void discardSharedPack(SharedPack shared, boolean replaced) throws ReflectiveOperationException {
+            sharedByHostId.remove(shared.offer.packId(), shared);
+            shared.aliases.forEach(id -> aliases.remove(id, shared));
+            var handler = replaced ? channel.pipeline().context(this) : null;
+            if (handler != null) {
+                for (var alias : shared.waitingAliases.keySet()) {
+                    handler.fireChannelRead(newStatus.newInstance(alias, discardedAction));
+                }
+            }
         }
 
         private void clearSharedPacks() {
-            physicalPacks.clear();
+            physicalOffers.forEach((id, offer) -> {
+                if (offer.pending != 0) {
+                    uncertainPhysicalIds.set(historyBucket(id));
+                }
+            });
+            physicalOffers.clear();
             sharedByHostId.clear();
             aliases.clear();
-            physicalOfferIds.clear();
             sharingComplete = true;
-        }
-
-        private void stopTracking() {
-            canTrack = false;
-            lastOffer = null;
-            pending.clear();
         }
 
         @Override
@@ -680,35 +747,54 @@ final class PackOfferInterceptor implements AutoCloseable {
             Runnable afterStatus = null;
             List<Object> forwarded = List.of();
             boolean forwardOriginal = true;
-            if (!closed && (canTrack || joinOffers != null || equivalentOffers != null
-                    || !delegatedRequired.isEmpty() || !physicalPacks.isEmpty())
+            if (!closed && (repeats.enabled || joinOffers != null || equivalentOffers != null
+                    || !delegatedRequired.isEmpty() || !physicalOffers.isEmpty())
                     && statusPacket.isInstance(packet)) {
                 try {
                     var action = statusAction.invoke(packet);
                     var id = (UUID) statusId.invoke(packet);
                     var name = ((Enum<?>) action).name();
                     boolean terminal = (boolean) statusTerminal.invoke(action);
-                    var shared = physicalPacks.get(id);
+                    boolean loaded = name.equals("SUCCESSFULLY_LOADED");
+                    var physical = physicalOffers.get(id);
+                    var shared = physical == null ? null : physical.shared;
+                    if (terminal) {
+                        repeats.complete(id, loaded);
+                        if (physical != null && physical.pending > 0) {
+                            physical.pending--;
+                            if (physical.pending == 0 && !physical.active) {
+                                physicalOffers.remove(id);
+                            }
+                            if (physical.pending != 0 && shared != null && !shared.loaded && !shared.failed
+                                    && name.equals("DISCARDED")) {
+                                // A compatible push is still pending. Paper's callbacks are also
+                                // keyed by UUID and would be retired by this superseded reply.
+                                return;
+                            }
+                        }
+                    }
                     if (shared != null && !shared.loaded && !shared.failed) {
-                        shared.actions.add(action);
+                        boolean first = shared.actions.add(action);
                         if (terminal) {
-                            shared.loaded = name.equals("SUCCESSFULLY_LOADED");
+                            shared.loaded = loaded;
                             shared.failed = !shared.loaded;
                         }
-                        if (!shared.aliases.isEmpty()) {
-                            forwarded = new ArrayList<>(shared.aliases.size());
-                            for (var alias : shared.aliases) {
+                        if (first && !shared.waitingAliases.isEmpty()) {
+                            forwarded = new ArrayList<>(shared.waitingAliases.size());
+                            for (var alias : shared.waitingAliases.keySet()) {
                                 forwarded.add(newStatus.newInstance(alias, action));
                             }
+                        }
+                        if (terminal) {
+                            shared.waitingAliases.clear();
                         }
                     }
                     if (shared != null) {
                         forwardOriginal = shared.originalOwner;
                     }
                     if (terminal) {
-                        pending.computeIfPresent(id, (key, count) -> count == 1 ? null : count - 1);
                         var equivalent = equivalentOffers == null ? null : equivalentOffers.get(id);
-                        if (name.equals("SUCCESSFULLY_LOADED")) {
+                        if (loaded) {
                             if (equivalent != null && !equivalent.loaded()) {
                                 equivalentOffers.put(id, new EquivalentOffer(equivalent.hostId(), equivalent.hash(), true));
                                 var player = joinedPlayer;
@@ -721,9 +807,6 @@ final class PackOfferInterceptor implements AutoCloseable {
                                 // This offer settled without loading. A later push can use the ID again.
                                 equivalentOffers.remove(id);
                             }
-                            if (lastOffer != null && lastOffer.id().equals(id)) {
-                                lastOffer = null;
-                            }
                         }
                         var failure = required ? requiredFailure(name) : null;
                         if (delegatedRequired.remove(id) && failure != null) {
@@ -731,7 +814,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                             afterStatus = () -> host.onPackStatus(player, failure);
                         }
                         var waiting = joinOffers == null ? null : joinOffers.get(id);
-                        if (waiting != null && !name.equals("SUCCESSFULLY_LOADED")) {
+                        if (waiting != null && !loaded) {
                             if (failure == null) {
                                 joinOffers.remove(id);
                             } else if (waiting.failure() == null) {
@@ -740,7 +823,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                         }
                     }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-                    stopTracking();
+                    repeats.stop();
                     joinOffers = null;
                     equivalentOffers = null;
                     clearSharedPacks();
@@ -819,11 +902,11 @@ final class PackOfferInterceptor implements AutoCloseable {
                     var ids = wirePackets.currentIds(context.pipeline(), connection);
                     if (ids != null) {
                         outbound = rewriteBytes(context, buffer, ids);
-                    } else if (lastOffer != null || !pending.isEmpty()) {
-                        stopTracking();
+                    } else if (repeats.hasHistory()) {
+                        repeats.stop();
                     }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-                    stopTracking();
+                    repeats.stop();
                     joinOffers = null;
                     equivalentOffers = null;
                     warn(e);
@@ -835,7 +918,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                 if (outbound == null) {
                     promise.trySuccess();
                 } else {
-                    if (canTrack || joinOffers != null || equivalentOffers != null) {
+                    if (repeats.enabled || joinOffers != null || equivalentOffers != null || !physicalOffers.isEmpty()) {
                         promise = watchWrite(promise);
                     }
                     context.write(outbound, promise);
@@ -847,15 +930,11 @@ final class PackOfferInterceptor implements AutoCloseable {
                 var input = buffer.duplicate();
                 int type = PackWirePackets.readVarInt(input);
                 if (type == ids.pop()) {
-                    // A removal can change precedence. Keep pending counts for replies already in flight.
-                    lastOffer = null;
                     var id = input.readBoolean() ? PackWirePackets.readId(input) : null;
-                    removeOffer(id);
+                    var wireId = popOffer(id);
                     if (id == null) {
-                        clearSharedPacks();
                         return buffer;
                     }
-                    var wireId = removeSharedOffer(id);
                     if (wireId == null) {
                         return null;
                     }
@@ -873,7 +952,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                 var url = PackWirePackets.readString(input, 32_767);
                 var hash = PackWirePackets.readString(input, 40);
                 if (input.readableBytes() < 2) {
-                    stopTracking();
+                    repeats.stop();
                     joinOffers = null;
                     equivalentOffers = null;
                     return buffer;
@@ -881,30 +960,23 @@ final class PackOfferInterceptor implements AutoCloseable {
                 var listener = packetListener.invoke(connection);
                 var mirror = resolveOffer(url, hash, listener);
                 // An optional push with no prompt ends in two zero bytes. Treat other tails as opaque.
-                var offer = canTrack && mirror != null && input.readableBytes() == 2
+                var offer = repeats.enabled && mirror != null && input.readableBytes() == 2
                         && input.getShort(input.readerIndex()) == 0 && hasNoStatusObligation(listener, id)
                         ? new RepeatableOffer(id, listener, url, hash, mirror) : null;
-                boolean awaitingStatus = pending.containsKey(id);
-                if (offer != null && !awaitingStatus && offer.equals(lastOffer)) {
+                if (repeats.redundant(offer)) {
                     return null;
                 }
                 var offerRequired = input.readBoolean();
-                if (shareOffer(id, mirror, offerRequired, listener)) {
+                var write = prepareOffer(id, mirror, offerRequired, listener);
+                if (write == null) {
                     return null;
                 }
-                var effectiveRequired = recordOffer(id, mirror, offerRequired, listener);
-                var orphan = trackPhysicalOffer(id, mirror, effectiveRequired, listener);
-                if (orphan != null) {
-                    context.write(physicalPop(context, ids, orphan), context.voidPromise());
+                if (write.orphan() != null) {
+                    context.write(physicalPop(context, ids, write.orphan()), context.voidPromise());
                 }
-                var outbound = mirror == null || (mirror.matches(url, hash) && effectiveRequired == offerRequired)
-                        ? buffer : replaceOffer(context, buffer, input, prefixLength, mirror, effectiveRequired);
-                if (canTrack) {
-                    // Replies only identify the UUID. An overlapping resend cannot establish which push loaded.
-                    lastOffer = awaitingStatus || effectiveRequired ? null : offer;
-                    pending.merge(id, 1, Integer::sum);
-                }
-                return outbound;
+                repeats.sent(id, write.required() ? null : offer);
+                return mirror == null || (mirror.matches(url, hash) && write.required() == offerRequired)
+                        ? buffer : replaceOffer(context, buffer, input, prefixLength, mirror, write.required());
             }
 
             private ByteBuf physicalPop(ChannelHandlerContext context, PackWirePackets.Ids ids, UUID id) {
@@ -946,23 +1018,110 @@ final class PackOfferInterceptor implements AutoCloseable {
     private record EquivalentOffer(UUID hostId, String hash, boolean loaded) {
     }
 
+    private record OfferWrite(boolean required, UUID orphan) {
+    }
+
+    private static final class PhysicalOffer {
+        private boolean active;
+        private int pending;
+        private SharedPack shared;
+    }
+
     private static final class SharedPack {
         private final UUID id;
-        private final UUID hostId;
-        private final boolean required;
+        private final OfferChange offer;
+        private boolean required;
         private final Set<UUID> aliases = new LinkedHashSet<>();
+        private final Map<UUID, Boolean> waitingAliases = new LinkedHashMap<>();
         private final Set<Object> actions = new LinkedHashSet<>();
         private boolean originalOwner = true;
         private boolean loaded;
         private boolean failed;
 
-        private SharedPack(UUID id, UUID hostId, boolean required) {
+        private SharedPack(UUID id, OfferChange offer, boolean required) {
             this.id = id;
-            this.hostId = hostId;
+            this.offer = offer;
             this.required = required;
         }
     }
 
     private record RepeatableOffer(UUID id, Object listener, String originalUrl, String originalHash, OfferChange mirror) {
+    }
+
+    private static int historyBucket(UUID id) {
+        return id.hashCode() & (HISTORY_BUCKETS - 1);
+    }
+
+    private static final class RepeatOffers {
+        private final int limit;
+        private final Map<UUID, Integer> pending = new HashMap<>();
+        private final BitSet uncertainIds = new BitSet();
+        private RepeatableOffer last;
+        private boolean enabled = true;
+        private boolean saturated;
+
+        private RepeatOffers(int limit) {
+            this.limit = limit;
+        }
+
+        private boolean redundant(RepeatableOffer offer) {
+            return offer != null && offer.equals(last) && !pending.containsKey(offer.id());
+        }
+
+        private boolean hasHistory() {
+            return last != null || !pending.isEmpty() || saturated || !uncertainIds.isEmpty();
+        }
+
+        private void sent(UUID id, RepeatableOffer candidate) {
+            if (!enabled) {
+                return;
+            }
+            last = null;
+            int bucket = historyBucket(id);
+            if (saturated || uncertainIds.get(bucket)) {
+                uncertainIds.set(bucket);
+                return;
+            }
+            int count = pending.getOrDefault(id, 0);
+            if (count == limit || (count == 0 && pending.size() == limit)) {
+                forgetPending();
+                uncertainIds.set(bucket);
+                saturated = true;
+                return;
+            }
+            if (count == 0) {
+                last = candidate;
+            }
+            pending.put(id, count + 1);
+        }
+
+        private void complete(UUID id, boolean loaded) {
+            pending.computeIfPresent(id, (key, count) -> count == 1 ? null : count - 1);
+            if (!loaded && last != null && last.id().equals(id)) {
+                last = null;
+            }
+        }
+
+        private void pop(UUID id) {
+            last = null;
+            if (id == null) {
+                forgetPending();
+                saturated = false;
+            }
+        }
+
+        private void forgetPending() {
+            // Pop-all permits fresh UUIDs to be tracked again. A fixed set of buckets
+            // conservatively remembers IDs whose replies may still arrive on this connection.
+            pending.keySet().forEach(id -> uncertainIds.set(historyBucket(id)));
+            pending.clear();
+        }
+
+        private void stop() {
+            enabled = false;
+            last = null;
+            pending.clear();
+            uncertainIds.clear();
+        }
     }
 }

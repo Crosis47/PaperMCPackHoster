@@ -125,8 +125,8 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         downloadUrls = new PackDownloadUrls(port, config.getString("public-url", ""));
 
         var prefix = downloadUrls.prefix();
-        boolean onDemand = config.getBoolean("mirror-on-demand", true);
-        catalog = new PackCatalog(getLogger(), prefix, onDemand);
+        boolean onDemand = config.getBoolean("mirror-on-demand", false);
+        catalog = new PackCatalog(getLogger(), prefix, onDemand, config.getStringList("on-demand-url-only-packs"));
         packs = catalog.discover(this);
         var byHash = new LinkedHashMap<String, PackCatalog.HostedPack>();
         for (var pack : packs) {

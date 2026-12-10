@@ -12,7 +12,13 @@ required: true
 # The server.properties pack goes first. At most 8 distinct URLs share a 12-second background budget.
 # Local packs are ready after discovery. Unresolved remote offers keep their original URLs.
 remote-packs: []
-# Attempt to mirror previously unseen direct HTTP(S) URLs sent by server plugins.
-mirror-on-demand: true
+# Opt in to server-side fetching of new direct HTTP(S) Java offers during play.
+# Hosted packs and configured startup mirrors work even when this is false.
+mirror-on-demand: false
+# With on-demand enabled, allow hashless offers for these exact query-free URLs.
+# List only trusted sources that serve the same immutable ZIP to every player.
+# Publish new versions at new URLs. If a producer pins a listed URL with a hash,
+# URL-only mirroring for that URL stops until restart.
+on-demand-url-only-packs: []
 # Log join coverage and offer IDs when diagnosing duplicate Java packs.
 debug-pack-offers: false

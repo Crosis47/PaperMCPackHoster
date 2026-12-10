@@ -193,6 +193,10 @@ class MirrorOrigin(ThreadingHTTPServer):
     def __init__(self):
         self.data = java_pack("Controlled Java mirror")
         self.on_demand_data = java_pack("On-demand only")
+        self.versions = (java_pack("Pinned version A"), java_pack("Updated version B"))
+        self.version = 0
+        self.race_data = java_pack("Concurrent identical Java mirrors")
+        self.race = threading.Barrier(2)
         self.hits = Counter()
         self.started = {}
         self.closed = {}
@@ -201,9 +205,29 @@ class MirrorOrigin(ThreadingHTTPServer):
         class Origin(BaseHTTPRequestHandler):
             def do_GET(handler):
                 path = urlsplit(handler.path).path
-                data = self.on_demand_data if path == "/on-demand.zip" else self.data
                 self.hits[path] += 1
                 self.started.setdefault(path, time.monotonic())
+                if path in ("/release", "/switch"):
+                    if path == "/release":
+                        self.release.set()
+                    else:
+                        self.version = 1
+                    handler.send_response(200)
+                    handler.send_header("Content-Length", "0")
+                    handler.end_headers()
+                    return
+                data = self.data
+                if path == "/on-demand.zip":
+                    data = self.on_demand_data
+                elif path == "/versioned.zip":
+                    data = self.versions[self.version]
+                elif path in ("/race-a.zip", "/race-b.zip"):
+                    data = self.race_data
+                    try:
+                        self.race.wait(timeout=1.5)
+                    except threading.BrokenBarrierError:
+                        handler.send_error(503)
+                        return
                 if path == "/redirect.zip":
                     handler.send_response(302)
                     handler.send_header("Location", "/redirect-target.zip")
@@ -216,6 +240,10 @@ class MirrorOrigin(ThreadingHTTPServer):
                     handler.send_response(200)
                     size = 250 * 1024 * 1024 + 1 if path == "/oversize.zip" else len(data)
                     handler.send_header("Content-Length", str(size))
+                    if path == "/personalized.zip":
+                        handler.send_header("Vary", "Cookie")
+                        handler.send_header("Set-Cookie", "session=fixture-private-cookie")
+                        handler.send_header("Cache-Control", "private, no-store")
                     handler.end_headers()
                 if path == "/oversize.zip":
                     return
@@ -375,15 +403,22 @@ def run_java_probe(args, root, scratch, java_classpath, *probe_args, timeout=90)
     require(result.returncode == 0, f"Java offer probe failed ({result.returncode})")
 
 
-def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, origin, upstream, local):
+def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, origin, upstream, local, mode):
     digest = hashlib.sha1(origin.data).hexdigest()
     identity = "ServerPackHost:url:"
     local_url = "-" if local is None else check_http(http_port, "Local pack while mirrors are pending",
                                                        "ServerPackHost:ServerPackHost/java.zip", local)
 
     def probe(config_url, config_hash, *offers):
+        actions = [part for action in offers for part in action]
         run_java_probe(args, root, scratch, java_classpath, str(java_port), local_url, config_url,
-                       "mirror", config_hash, *offers, timeout=25)
+                       "mirror", config_hash, *actions, timeout=25)
+
+    def offer(url, expected_url, expected_hash="", pin=""):
+        return ("offer", url, pin, expected_url, expected_hash)
+
+    def snapshots():
+        return list(scratch.glob("papermc-pack-hoster-*/remote-*.zip"))
 
     if local is None:
         mirror = origin.url("/upstream.zip")
@@ -394,7 +429,7 @@ def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, 
         eventually(lambda: "/body.zip" in origin.started, "held download before plugin disable")
         require(any(scratch.glob("papermc-pack-hoster-*/remote-*.zip")), "expected remote snapshots before disable")
         disabled_at = time.monotonic()
-        probe(upstream, wrong_hash, mirror, hosted, digest, "disable")
+        probe(upstream, wrong_hash, offer(mirror, hosted, digest), ("disable",))
         eventually(lambda: "/body.zip" in origin.closed, "transport cancellation on plugin disable", timeout=3)
         cancellation = origin.closed["/body.zip"] - disabled_at
         require(0 <= cancellation < 8, "origin did not close within the disable test window")
@@ -406,25 +441,82 @@ def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, 
               f"({cancellation:.2f}s including probe login)", flush=True)
         return
 
+    if mode == "opt-in":
+        hosted = check_http(http_port, "Configured startup mirror with opt-in", identity + upstream, origin.data, wait=True)
+        on_demand = origin.url("/on-demand.zip")
+        on_demand_route = download_route(http_port, identity + on_demand, origin.on_demand_data)
+        on_demand_hash = hashlib.sha1(origin.on_demand_data).hexdigest()
+        versioned = origin.url("/versioned.zip")
+        version_a, version_b = origin.versions
+        version_route = download_route(http_port, identity + versioned, version_a)
+        version_hash = hashlib.sha1(version_a).hexdigest()
+        slow = origin.url("/on-demand-slow.zip")
+        personalized = origin.url("/personalized.zip")
+        with_query = origin.url("/query.zip?signature=fixture-private-query")
+        unlisted = origin.url("/unlisted.zip")
+        race_a, race_b = (origin.url(f"/race-{name}.zip") for name in ("a", "b"))
+        race_paths = [download_route(http_port, identity + url, origin.race_data) for url in (race_a, race_b)]
+
+        probe(hosted, digest, offer(on_demand, on_demand_route, on_demand_hash),
+              offer(on_demand, on_demand_route, on_demand_hash),
+              offer(on_demand, on_demand_route, on_demand_hash, on_demand_hash), offer(on_demand, on_demand),
+              offer(versioned, version_route, version_hash, version_hash), ("get", origin.url("/switch")),
+              offer(versioned, versioned), offer(versioned, version_route, version_hash, version_hash),
+              offer(with_query, with_query), offer(unlisted, unlisted), offer(personalized, personalized),
+              ("race", race_a, race_b, *race_paths, hashlib.sha1(origin.race_data).hexdigest()), offer(slow, slow))
+
+        check_http(http_port, "Previously published URL-only route after a pin", identity + on_demand, origin.on_demand_data)
+        check_http(http_port, "Pinned version A after origin changes", identity + versioned, version_a)
+        require(origin.hits["/on-demand.zip"] == origin.hits["/versioned.zip"] == 1,
+                "cached, pinned or excluded offers caused an unexpected fetch")
+        with HTTP.open(versioned, timeout=2) as response:
+            require(response.read() == version_b, "the fixture origin did not change to version B")
+        require(origin.hits["/query.zip"] == origin.hits["/unlisted.zip"] == 0 and origin.hits["/personalized.zip"] == 1,
+                "hashless on-demand source eligibility was not enforced")
+        for url in (with_query, unlisted, personalized, slow):
+            require(http_status(download_route(http_port, identity + url, origin.data)) == 404,
+                    "ineligible response acquired a ZIP route")
+        canonical = [url for url in race_paths if http_status(url) == 200]
+        require(len(canonical) == 1 and origin.hits["/race-a.zip"] == origin.hits["/race-b.zip"] == 1,
+                "concurrent mirrors did not reuse one canonical route after two downloads")
+        with HTTP.open(canonical[0], timeout=2) as response:
+            require(response.read() == origin.race_data, "canonical route changed the archived bytes")
+        eventually(lambda: "/on-demand-slow.zip" in origin.closed, "on-demand body cancellation", timeout=3)
+        require(origin.closed["/on-demand-slow.zip"] - origin.started["/on-demand-slow.zip"] < 4,
+                "on-demand mirror did not release the original offer within its budget")
+        eventually(lambda: sorted(p.read_bytes() for p in snapshots())
+                   == sorted([origin.data, origin.on_demand_data, version_a, origin.race_data]),
+                   "one exact snapshot per archive after duplicate and cancelled downloads")
+        print("PASS opt-in source eligibility, pinned URL isolation, canonical concurrent publication and cancellation",
+              flush=True)
+        return
+
     eventually(lambda: "/hold.zip" in origin.started, "held startup mirror")
     ready_after = time.monotonic() - origin.started["/hold.zip"]
     require(ready_after < 3 and "/hold.zip" not in origin.closed, "Paper waited for the held startup mirror")
     require(http_status(download_route(http_port, identity + upstream, origin.data)) == 404,
             "partial archive already had a route")
-    probe(upstream, "", upstream, upstream, "")
-    origin.release.set()
+    route = download_route(http_port, identity + upstream, origin.data)
+    probe(upstream, "", offer(upstream, upstream), ("get", origin.url("/release")), ("ready", route),
+          offer(upstream, route, digest))
     hosted = check_http(http_port, "Verified late mirror", identity + upstream, origin.data, wait=True)
     eventually(lambda: "/headers.zip" in origin.started, "completed aliases and failed imports")
     alias = origin.url("/alias.zip")
     failed = origin.url("/failed.zip?signature=fixture-private-query")
     redirect = origin.url("/redirect.zip")
     oversize = origin.url("/oversize.zip")
-    probe(hosted, digest, alias, hosted, digest, failed, failed, "", redirect, redirect, "", oversize, oversize, "")
+    on_demand = origin.url("/on-demand.zip")
+    pinned = origin.url("/versioned.zip")
+    version_hash = hashlib.sha1(origin.versions[0]).hexdigest()
+    probe(hosted, digest, offer(alias, hosted, digest), offer(failed, failed), offer(redirect, redirect),
+          offer(oversize, oversize), offer(on_demand, on_demand), offer(pinned, pinned, version_hash, version_hash))
+    require(origin.hits["/on-demand.zip"] == origin.hits["/versioned.zip"] == 0,
+            "default configuration fetched an unfamiliar producer URL")
     require(origin.hits["/hold.zip"] == 1 and origin.hits["/alias.zip"] == 1,
             "duplicate URL was downloaded or alias was not verified")
     require(origin.hits["/redirect-target.zip"] == 0, "mirror followed a redirect")
     require(http_status(download_route(http_port, identity + alias, origin.data)) == 404
-            and len(list(scratch.glob("papermc-pack-hoster-*/remote-*.zip"))) <= 2,
+            and len(snapshots()) <= 2,
             "duplicate bytes were published as a separate archive")
     eventually(lambda: "/body.zip" in origin.closed, "startup batch body cancellation", timeout=15)
     duration = origin.closed["/body.zip"] - origin.started["/hold.zip"]
@@ -432,25 +524,13 @@ def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, 
     require(9 <= duration <= 14 and 2 <= header_duration <= 6, "mirror deadlines did not bound the observed requests")
     require(origin.hits["/skipped.zip"] == 0 and origin.hits["/over-cap.zip"] == 0,
             "mirror queued more work after the deadline or URL cap")
-    eventually(lambda: len(list(scratch.glob("papermc-pack-hoster-*/remote-*.zip"))) == 1,
-               "removal of partial and duplicate snapshots")
+    eventually(lambda: len(snapshots()) == 1, "removal of partial and duplicate snapshots")
     require(http_status(download_route(http_port, identity + origin.url("/body.zip"), origin.data)) == 404,
             "timed-out download was later published")
     print(f"PASS local readiness ({ready_after:.2f}s after held request), early/original and late/verified offers, "
           f"deduplication, failed/redirect/oversize responses, headers ({header_duration:.2f}s) "
           f"and cumulative body deadline ({duration:.2f}s)", flush=True)
-    on_demand = origin.url("/on-demand.zip")
-    on_demand_identity = identity + on_demand
-    on_demand_route = download_route(http_port, on_demand_identity, origin.on_demand_data)
-    on_demand_hash = hashlib.sha1(origin.on_demand_data).hexdigest()
-    slow = origin.url("/on-demand-slow.zip")
-    probe(hosted, digest, on_demand, on_demand_route, on_demand_hash,
-          on_demand, on_demand_route, on_demand_hash, slow, slow, "")
-    check_http(http_port, "On-demand Java pack", on_demand_identity, origin.on_demand_data)
-    require(origin.hits["/on-demand.zip"] == 1, "on-demand mirror was fetched more than once")
-    eventually(lambda: "/on-demand-slow.zip" in origin.closed, "on-demand body cancellation", timeout=3)
-    require(origin.closed["/on-demand-slow.zip"] - origin.started["/on-demand-slow.zip"] < 4,
-            "on-demand mirror did not release the original offer within its budget")
+    print("PASS default fetching stays off for unfamiliar URL-only and pinned offers", flush=True)
 
 
 def run(args, bedrock, compression=None, mirrors=None, matching_config=False, join_handoff=False):
@@ -465,7 +545,7 @@ def run(args, bedrock, compression=None, mirrors=None, matching_config=False, jo
         mode += f" (Java offers, compression threshold {compression})"
     print(f"Running {mode}", flush=True)
     public_url = "https://[::1]/cdn/Pack_assets~/" if compression == 1 and not mirrors and not join_handoff else ""
-    if mirrors:
+    if mirrors or matching_config:
         origin = MirrorOrigin()
         imported = origin.data
     else:
@@ -498,8 +578,6 @@ def run(args, bedrock, compression=None, mirrors=None, matching_config=False, jo
             owner = "PackFixture" if bedrock else "ServerPackHost"
             source = "PackFixture/resource-packs" if bedrock else "PaperMCPackHoster/packs"
             local = None if mirrors == "remote-only" else java_pack("Discovered Java pack")
-            if matching_config:
-                local = imported
             if local is not None:
                 put(plugins / source / "java.zip", local)
             if join_handoff:
@@ -508,7 +586,11 @@ def run(args, bedrock, compression=None, mirrors=None, matching_config=False, jo
             upstream_path = "/upstream.zip"
             config_hash = hashlib.sha1(imported).hexdigest() if compression != -1 else ""
             remote_paths = []
-            if mirrors == "readiness":
+            if matching_config:
+                config_hash = hashlib.sha1(local).hexdigest()
+            elif mirrors == "opt-in":
+                config_hash = ""
+            elif mirrors == "readiness":
                 upstream_path = "/hold.zip?signature=fixture-private-query"
                 config_hash = ""
                 remote_paths = [upstream_path, "/alias.zip", "/alias.zip", "/failed.zip?signature=fixture-private-query",
@@ -539,6 +621,11 @@ resource-pack-sha1={config_hash}
             listener_config = f"port: {http_port}\nbind-address: {LOOPBACK}\nrequired: true\n"
             if remote_paths:
                 listener_config += "remote-packs:\n" + "".join(f"  - '{origin.url(path)}'\n" for path in remote_paths)
+            if mirrors == "opt-in":
+                trusted = ("/on-demand.zip", "/on-demand-slow.zip", "/versioned.zip", "/personalized.zip",
+                           "/query.zip?signature=fixture-private-query", "/race-a.zip", "/race-b.zip")
+                listener_config += "mirror-on-demand: true\non-demand-url-only-packs:\n"
+                listener_config += "".join(f"  - '{origin.url(path)}'\n" for path in trusted)
             put(config, listener_config + f"public-url: '{public_url}'\n")
         console = root / "console.log"
         thread = threading.Thread(target=origin.serve_forever)
@@ -563,9 +650,11 @@ resource-pack-sha1={config_hash}
                             )):
                                 print(line, flush=True)
                         if mirrors:
-                            exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, origin, upstream, local)
+                            exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port,
+                                             origin, upstream, local, mirrors)
                             log = console.read_text(encoding="utf-8", errors="replace")
-                            require("fixture-private-query" not in log, "logs exposed a URL query")
+                            require(all(secret not in log for secret in ("fixture-private-query", "fixture-private-cookie")),
+                                    "mirror logs exposed a fixture secret")
                             if mirrors == "readiness":
                                 require("Java mirrors are limited to the first 8 distinct URLs" in log,
                                         "mirror URL cap was not enforced")
@@ -573,21 +662,24 @@ resource-pack-sha1={config_hash}
                             local_url = check_http(http_port, "Discovered Java pack", f"ServerPackHost:{owner}/java.zip",
                                                    local, public_url)
                             if matching_config:
-                                eventually(lambda: "Mirroring Java pack from " + LOOPBACK in
-                                           console.read_text(encoding="utf-8", errors="replace"), "configuration mirror")
                                 import_url = local_url
                             else:
                                 import_url = check_http(http_port, "Imported Java pack", f"ServerPackHost:url:{upstream}",
                                                         imported, public_url, wait=True)
                         if compression is not None and not mirrors:
                             probe_mode = "matching-config" if matching_config else ("raw" if compression == -1 else "compressed")
-                            extra = []
+                            extra = [upstream] if matching_config else []
                             if join_handoff:
                                 probe_mode = "join-handoff"
                                 extra.append(check_http(http_port, "Second Java join pack",
                                                         f"ServerPackHost:{owner}/second.zip", second))
                             run_java_probe(args, root, scratch, java_classpath, str(java_port), local_url, import_url,
                                            probe_mode, *extra)
+                            if matching_config:
+                                require(origin.hits[upstream_path] == 0, "a known configured hash fetched the origin")
+                                require(not any(scratch.glob("papermc-pack-hoster-*/remote-*.zip")),
+                                        "a known configured hash created a second snapshot")
+                                print("PASS known configured hash reused hosted bytes without a URL-only association", flush=True)
                             if join_handoff:
                                 log = console.read_text(encoding="utf-8", errors="replace")
                                 for player in ("JoinGap", "JoinEarly"):
@@ -683,11 +775,11 @@ def main():
         if mode == "paper":
             check_http_policy(args)
         if mode == "paper" and args.java_offers:
-            run(args, False, -1, join_handoff=True)
             for compression in (1, -1):
                 run(args, False, compression)
+                run(args, False, compression, join_handoff=True)
             run(args, False, -1, matching_config=True)
-            for mirrors in ("readiness", "remote-only"):
+            for mirrors in ("readiness", "remote-only", "opt-in"):
                 run(args, False, 1, mirrors)
         else:
             run(args, mode == "bedrock")
