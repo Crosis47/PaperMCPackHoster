@@ -32,8 +32,21 @@ Each run creates a new server directory under `target` (or `--work-dir`),
 uses loopback listeners and synthetic packs, then shuts down and deletes the
 directory. The Bedrock probe uses a self-signed identity and ephemeral keys
 against the disposable Geyser instance. Floodgate is loaded to exercise the
-shared-library integration. Missing inputs produce explicit `SKIP` lines
-(exit 77 if all requested modes skip). Startup and probe failures exit nonzero.
+shared-library integration. Each mode with missing inputs prints a `SKIP` line
+listing those inputs. The runner uses these exit codes:
+
+- `0` means every requested mode passed, including when a single mode was requested.
+- `3` means a combined run was `INCOMPLETE`. One mode passed and the other skipped.
+- `77` means every requested mode skipped.
+- `1` means a startup, probe or shutdown check failed. The failure takes
+  precedence over any skips.
+
+Each Paper server must respond to the console `stop` command and exit with
+code zero within 20 seconds. This includes the escaped-prefix case, where
+the plugin is expected to reject its configuration while Paper stays up.
+An early exit, abnormal exit code or forced kill fails the run. The runner
+still attempts cleanup after a failed assertion and reports any shutdown
+problem alongside the original failure.
 
 - Both modes verify exact HTTP bytes and the SHA-1 route for a discovered pack
   and a server-properties pack imported from a loopback origin. A wrong SHA-1
@@ -94,11 +107,17 @@ shared-library integration. Missing inputs produce explicit `SKIP` lines
 
 Both protocol probes use the Geyser build below.
 
-## Tested inputs
+## Historical fixture inputs
 
-Production source revision `82e3475d6084467f42fa0bb7ed398867998bf1a9`.
-Build and runtime used Eclipse Temurin 25.0.5+8-LTS, with Maven 3.9.15 for
-`mvn -o -B clean verify`. Maven packages the plugin and runs zero tests.
+The inventory below comes from the fixture run against production source
+revision `82e3475d6084467f42fa0bb7ed398867998bf1a9`. That build and runtime
+used Eclipse Temurin 25.0.5+8-LTS and Maven 3.9.15. Maven packages the plugin
+and runs zero tests.
+
+For a current run, record the checkout from `git rev-parse HEAD`, any local
+changes, the exit result and the SHA-256 values printed by the runner.
+Build the plugin from that checkout before running the smoke tests so its
+reported JAR hash identifies the build under test.
 
 | Input | Runtime identity or resolved artifact | SHA-256 |
 | --- | --- | --- |

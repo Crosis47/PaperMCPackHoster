@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -337,17 +337,37 @@ def check_http_policy(args):
 
 def stop(process):
     if process.poll() is not None:
-        return
+        raise RuntimeError(f"Paper exited before the stop command (exit {process.returncode})")
     try:
         process.stdin.write(b"stop\n")
         process.stdin.flush()
         process.wait(timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    finally:
+    except (OSError, subprocess.TimeoutExpired) as error:
+        reason = ("Paper did not stop within 20 seconds" if isinstance(error, subprocess.TimeoutExpired)
+                  else f"Could not stop Paper through its console: {error}")
         if process.poll() is None:
-            process.kill()
-            process.wait()
+            try:
+                process.kill()
+                process.wait()
+            except OSError as cleanup_error:
+                raise RuntimeError(f"{reason}; forced cleanup failed: {cleanup_error}") from error
+            raise RuntimeError(f"{reason}; forcibly killed Paper (exit {process.returncode})") from error
+        raise RuntimeError(f"{reason}; Paper exited with code {process.returncode}") from error
+    require(process.returncode == 0, f"Paper exited with code {process.returncode} after the stop command")
+
+
+@contextmanager
+def paper_shutdown(process):
+    try:
+        yield
+    except BaseException:
+        try:
+            stop(process)
+        except RuntimeError as error:
+            print(f"Paper cleanup: {error}", file=sys.stderr, flush=True)
+        raise
+    else:
+        stop(process)
 
 
 def await_server(process, console, bedrock, rejected_prefix=False, local_packs=1):
@@ -375,23 +395,22 @@ def await_server(process, console, bedrock, rejected_prefix=False, local_packs=1
 
 
 def start_paper(args, root, scratch, output):
+    # Closing stdin must not retry a failed stop write.
     return subprocess.Popen(
         [args.java, "-Xms512m", "-Xmx1600m", "-Dterminal.jline=false",
          "-Dterminal.ansi=false", f"-Djava.io.tmpdir={scratch}", "-jar", args.paper, "--nogui"],
-        cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+        cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, bufsize=0,
     )
 
 
 def check_rejected_prefix(args, root, scratch, console, http_port):
     with console.open("wb") as output, start_paper(args, root, scratch, output) as process:
-        try:
+        with paper_shutdown(process):
             await_server(process, console, False, rejected_prefix=True)
             with socket.socket() as client:
                 client.settimeout(2)
                 require(client.connect_ex((LOOPBACK, http_port)) != 0, "invalid prefix opened the HTTP port")
             require(not any(scratch.glob("papermc-pack-hoster-*")), "invalid prefix left temporary archives")
-        finally:
-            stop(process)
     print("PASS Paper rejected an escaped public-url before binding or creating snapshots", flush=True)
 
 
@@ -641,7 +660,7 @@ resource-pack-sha1={config_hash}
                 if compression is not None:
                     java_classpath = prepare_java_offers(args, root, plugins)
                 with start_paper(args, root, scratch, output) as process:
-                    try:
+                    with paper_shutdown(process):
                         log = await_server(process, console, bedrock, local_packs=int(local is not None) + join_handoff)
                         for line in log.splitlines():
                             if any(marker in line for marker in (
@@ -699,8 +718,6 @@ resource-pack-sha1={config_hash}
                                 cwd=client, timeout=40,
                             )
                             require(probe.returncode == 0, f"Bedrock download probe failed ({probe.returncode})")
-                    finally:
-                        stop(process)
                 require(not any(scratch.glob("papermc-pack-hoster-*")), "Paper shutdown left temporary archives")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise RuntimeError(f"{mode}: {error}\nPaper console tail:\n"
@@ -752,15 +769,17 @@ def main():
     if not args.accept_eula:
         common.append("--accept-eula")
 
-    ran = False
+    completed = []
+    skipped = []
     for mode in ("paper", "bedrock") if args.mode == "both" else (args.mode,):
         missing = common + (client if mode == "bedrock" or args.java_offers else [])
         if mode == "bedrock":
             missing += bedrock
         if missing:
             print(f"SKIP {mode}: missing " + ", ".join(missing), flush=True)
+            skipped.append(mode)
             continue
-        if not ran:
+        if not completed:
             args.work_dir = args.work_dir.resolve()
             require("!" not in str(args.work_dir), "Paperclip requires a --work-dir without '!'")
             args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -783,8 +802,13 @@ def main():
                 run(args, False, 1, mirrors)
         else:
             run(args, mode == "bedrock")
-        ran = True
-    return 0 if ran else 77
+        completed.append(mode)
+    if not completed:
+        return 77
+    if skipped:
+        print(f"INCOMPLETE: passed {', '.join(completed)}; skipped {', '.join(skipped)}", flush=True)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
