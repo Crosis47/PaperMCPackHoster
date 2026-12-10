@@ -2,6 +2,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -9,10 +11,15 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import net.kyori.adventure.resource.ResourcePackInfo;
 import net.kyori.adventure.resource.ResourcePackRequest;
 import net.kyori.adventure.resource.ResourcePackStatus;
@@ -21,12 +28,14 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
+import net.minecraft.network.protocol.common.ServerboundResourcePackPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBundlePacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -35,8 +44,11 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
     private static final String CHANNEL = "packtest:check";
     private static final String ORIGIN = "https://fixture.invalid/original.zip";
     private static final UUID OPENING = new UUID(0, 100);
+    private static final UUID SECOND = new UUID(0, 101);
     private String hash;
+    private String secondHash;
     private ResourcePackStatus callbackStatus;
+    private final Map<UUID, List<ResourcePackStatus>> joinStatuses = new LinkedHashMap<>();
 
     @Override
     public void onEnable() {
@@ -44,6 +56,10 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
             var local = Path.of("plugins/PaperMCPackHoster/packs/java.zip");
             if (Files.exists(local)) {
                 hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(Files.readAllBytes(local)));
+            }
+            var second = local.resolveSibling("second.zip");
+            if (Files.exists(second)) {
+                secondHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(Files.readAllBytes(second)));
             }
         } catch (Exception error) {
             throw new IllegalStateException(error);
@@ -53,11 +69,15 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
         getServer().getMessenger().registerOutgoingPluginChannel(this, CHANNEL);
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onJoin(PlayerJoinEvent event) {
         // Join offers run before the host's scheduled send. The probe withholds a result for this push.
         if (hash != null) {
             var player = event.getPlayer();
+            if (secondHash != null) {
+                setUpJoinHandoff(player);
+                return;
+            }
             switch (player.getName()) {
                 case "JoinOwner", "JoinRemoved", "JoinWrapped" -> getServer().getScheduler().runTask(this, () -> {
                     if (player.getName().equals("JoinWrapped")) {
@@ -75,6 +95,110 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
                 });
                 default -> channel(player).writeAndFlush(push(OPENING, false, "join", "f".repeat(40)));
             }
+        }
+    }
+
+    private void setUpJoinHandoff(Player player) {
+        wrapChannel(player);
+        joinStatuses.clear();
+        switch (player.getName()) {
+            case "JoinHostFirst" -> { }
+            case "JoinProducers" -> getServer().getScheduler().runTask(this, () -> sendJoinProducers(player));
+            case "JoinGap" -> beforeFallback(() -> {
+                sendJoinProducers(player);
+                drainWrites(player);
+            });
+            case "JoinGapLoaded" -> beforeFallback(() -> {
+                sendAndWaitForTerminal(player);
+                sendProducer(player, SECOND, secondHash);
+                drainWrites(player);
+            });
+            case "JoinPopAfter", "JoinReplace" -> {
+                getServer().getScheduler().runTask(this, () -> sendJoinProducers(player));
+                beforeFallback(() -> {
+                    if (player.getName().equals("JoinPopAfter")) {
+                        player.removeResourcePack(OPENING);
+                    } else {
+                        sendProducer(player, OPENING, "f".repeat(40));
+                    }
+                    drainWrites(player);
+                });
+            }
+            case "JoinEarly" -> getServer().getScheduler().runTask(this, () -> sendAndWaitForTerminal(player));
+            default -> throw new AssertionError(player.getName());
+        }
+    }
+
+    private void beforeFallback(Runnable action) {
+        // Interpose at the first stack read on the server thread. In the baseline this is after
+        // Netty selected coverage. Restore the real list before running the one-shot action.
+        try {
+            var host = getServer().getPluginManager().getPlugin("PaperMCPackHoster");
+            var field = host.getClass().getDeclaredField("packStack");
+            field.setAccessible(true);
+            var stack = field.get(host);
+            field.set(host, Proxy.newProxyInstance(List.class.getClassLoader(), new Class<?>[]{List.class},
+                    (proxy, method, args) -> {
+                        field.set(host, stack);
+                        action.run();
+                        return method.invoke(stack, args);
+                    }));
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
+    }
+
+    private void sendJoinProducers(Player player) {
+        sendProducer(player, OPENING, hash);
+        sendProducer(player, SECOND, secondHash);
+    }
+
+    private void sendProducer(Player player, UUID id, String sha1) {
+        var statuses = new ArrayList<ResourcePackStatus>();
+        joinStatuses.put(id, statuses);
+        player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
+                .packs(ResourcePackInfo.resourcePackInfo(id, URI.create(ORIGIN), sha1))
+                .required(false).replace(false)
+                .prompt(net.kyori.adventure.text.Component.text("join owner " + id.getLeastSignificantBits()))
+                .callback((pack, status, audience) -> {
+                    if (!getServer().isPrimaryThread() || !pack.equals(id) || !audience.equals(player)) {
+                        throw new AssertionError("Producer callback did not keep its server thread, ID and audience");
+                    }
+                    statuses.add(status);
+                    if (status == ResourcePackStatus.FAILED_DOWNLOAD) {
+                        getLogger().info(player.getName() + " producer failure callback for " + pack);
+                    }
+                }).build());
+    }
+
+    private static void drainWrites(Player player) {
+        var netty = channel(player);
+        netty.eventLoop().submit(() -> { netty.flush(); }).syncUninterruptibly();
+    }
+
+    private void sendAndWaitForTerminal(Player player) {
+        var netty = channel(player);
+        var terminal = new CountDownLatch(1);
+        netty.pipeline().addBefore("packet_handler", "fixture_early_terminal", new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext context, Object message) {
+                context.fireChannelRead(message);
+                if (message instanceof ServerboundResourcePackPacket status && status.id().equals(OPENING)
+                        && status.action().isTerminal()) {
+                    context.pipeline().remove(this);
+                    terminal.countDown();
+                }
+            }
+        });
+        sendProducer(player, OPENING, hash);
+        drainWrites(player);
+        try {
+            if (!terminal.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Probe did not send a terminal reply before the join handoff resumed");
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(error);
         }
     }
 
@@ -108,6 +232,15 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
         }
         if (operation.equals("status")) {
             mark(player, String.valueOf(callbackStatus));
+            return;
+        }
+        if (operation.equals("join-producers")) {
+            sendJoinProducers(player);
+            mark(player, "ok");
+            return;
+        }
+        if (operation.equals("join-statuses")) {
+            mark(player, joinStatuses.toString());
             return;
         }
         if (operation.equals("pop-id")) {

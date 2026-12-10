@@ -31,7 +31,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
-import java.util.function.Consumer;
 import java.util.logging.Level;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.resource.ResourcePackStatus;
@@ -141,7 +140,7 @@ final class PackOfferInterceptor implements AutoCloseable {
         holder.getMethod("addListener", Key.class, listenerType).invoke(null, KEY, listener);
     }
 
-    void finishJoin(Player player, Consumer<Set<String>> send) {
+    void finishJoin(Player player, Runnable send) {
         try {
             var listener = playerListener.get(playerHandle.invoke(player));
             var handler = connections.get(listenerConnection.get(listener));
@@ -149,11 +148,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                 var channel = handler.channel;
                 channel.eventLoop().execute(() -> {
                     if (!closed && channel.isActive()) {
-                        var covered = handler.finishJoin(player);
-                        if (debugOffers) {
-                            handler.trace("join matched " + covered.size() + " archive(s)");
-                        }
-                        host.getServer().getScheduler().runTask(host, () -> send.accept(covered));
+                        handler.finishJoin(player, send);
                     }
                 });
                 return;
@@ -164,7 +159,7 @@ final class PackOfferInterceptor implements AutoCloseable {
         if (debugOffers) {
             host.getLogger().info("Java pack join has no attached connection handler; using the host stack.");
         }
-        send.accept(Set.of());
+        send.run();
     }
 
     private PackWirePackets wirePackets(ClassLoader loader, Class<?> connection) {
@@ -246,9 +241,10 @@ final class PackOfferInterceptor implements AutoCloseable {
         private final Map<UUID, SharedPack> aliases = new HashMap<>();
         private final Set<UUID> physicalOfferIds = new HashSet<>();
         private boolean sharingComplete = true;
-        private Map<UUID, String> joinOffers = joinPackHashes.isEmpty() ? null : new LinkedHashMap<>();
+        private Map<UUID, JoinOffer> joinOffers = joinPackHashes.isEmpty() ? null : new LinkedHashMap<>();
         // A null value marks a reused, removed or otherwise ineligible ID.
         private Map<UUID, EquivalentOffer> equivalentOffers = joinPackHashes.isEmpty() ? null : new HashMap<>();
+        private final Set<String> committedJoinPacks = new HashSet<>();
         private final Set<UUID> delegatedRequired = new HashSet<>();
         private Player joinedPlayer;
         private RepeatableOffer lastOffer;
@@ -264,26 +260,11 @@ final class PackOfferInterceptor implements AutoCloseable {
             host.getLogger().info("Java pack connection " + channel.id().asShortText() + " " + message);
         }
 
-        private Set<String> finishJoin(Player player) {
+        private void finishJoin(Player player, Runnable send) {
             joinedPlayer = player;
-            if (joinOffers == null) {
-                return Set.of();
-            }
-            var covered = new HashSet<String>();
-            if (equivalentOffers != null) {
-                for (var offer : equivalentOffers.values()) {
-                    if (offer != null && offer.loaded()) {
-                        covered.add(offer.hash());
-                    }
-                }
-            }
-            joinOffers.forEach((id, hash) -> {
-                if (covered.add(hash) && required) {
-                    delegatedRequired.add(id);
-                }
-            });
-            joinOffers = null;
-            return covered;
+            // Keep tracking until each fallback reaches this event loop. Writes and replies can
+            // change coverage while the server thread builds and sends the Adventure request.
+            host.getServer().getScheduler().runTask(host, send);
         }
 
         private boolean recordOffer(UUID id, OfferChange mirror, boolean offerRequired, Object listener) {
@@ -308,18 +289,19 @@ final class PackOfferInterceptor implements AutoCloseable {
                     equivalentOffers.put(id, equivalent);
                 }
             }
-            if (!play || joinOffers == null || !matchesJoinPack) {
+            if (!play || joinOffers == null || !matchesJoinPack || committedJoinPacks.contains(mirror.hash())) {
                 return offerRequired;
             }
 
             // Apply the host's join policy to the first eligible producer offer for these bytes.
             // A separate required push would assign a second cache ID to the same ZIP.
             boolean effectiveRequired = offerRequired || (required && freshEquivalent
-                    && !joinOffers.containsValue(mirror.hash()) && joinOffers.size() < MAX_JOIN_OFFERS);
+                    && joinOffers.values().stream().noneMatch(offer -> offer.hash().equals(mirror.hash()))
+                    && joinOffers.size() < MAX_JOIN_OFFERS);
             if (joinOffers.size() == MAX_JOIN_OFFERS) {
                 joinOffers = null;
             } else if (!required || effectiveRequired) {
-                joinOffers.put(id, mirror.hash());
+                joinOffers.put(id, new JoinOffer(mirror.hash(), null));
             }
             return effectiveRequired;
         }
@@ -537,14 +519,17 @@ final class PackOfferInterceptor implements AutoCloseable {
                 throws ReflectiveOperationException {
             // Share the host's fallback with an equivalent producer layer on the same connection.
             if (mirror == null || !playListener.isInstance(listener)
-                    || id.equals(serverPackId) || !joinPackHashes.contains(mirror.hash())
-                    || !sharingComplete || physicalOfferIds.contains(id)) {
+                    || !joinPackHashes.contains(mirror.hash())) {
                 return false;
             }
-            var shared = sharedByHostId.get(mirror.packId());
             boolean hostOffer = id.equals(mirror.packId());
-            if (shared == null || shared.failed || (!hostOffer && !shared.id.equals(mirror.packId()))
-                    || (offerRequired && !shared.required && !shared.loaded && !hostOffer)
+            if (hostOffer && joinedPlayer != null && coverJoinOffer(id, mirror.hash(), listener)) {
+                return true;
+            }
+            var shared = sharedByHostId.get(mirror.packId());
+            if (id.equals(serverPackId) || !sharingComplete || physicalOfferIds.contains(id)
+                    || shared == null || shared.failed || (!hostOffer && !shared.id.equals(mirror.packId()))
+                    || (offerRequired && !shared.required && !shared.loaded)
                     || aliases.size() >= MAX_JOIN_OFFERS
                     || (aliases.containsKey(id) && aliases.get(id) != shared)) {
                 return false;
@@ -564,6 +549,58 @@ final class PackOfferInterceptor implements AutoCloseable {
             }
             replay.forEach(handler::fireChannelRead);
             return true;
+        }
+
+        private boolean coverJoinOffer(UUID id, String hash, Object listener) throws IllegalAccessException {
+            var registered = (Map<?, ?>) callbacks.get(listener);
+            if (!(registered.get(id) instanceof PaperMCPackHoster.JoinPackCallback callback)
+                    || !committedJoinPacks.add(hash)) {
+                return false;
+            }
+            var selected = takeJoinOffer(hash);
+            boolean loaded = hasLoadedJoinOffer(hash);
+            if (!loaded && selected == null) {
+                return false;
+            }
+            var failure = loaded ? null : selected.getValue().failure();
+            if (!loaded && failure == null && required) {
+                delegatedRequired.add(selected.getKey());
+            }
+            var player = joinedPlayer;
+            host.getServer().getScheduler().runTask(host, () -> {
+                // The fallback never went out. Retire its own callback without producing a status
+                // or claiming ownership of the producer's physical pack.
+                registered.remove(id, callback);
+                callback.covered(id);
+                if (failure != null) {
+                    host.onPackStatus(player, failure);
+                }
+            });
+            return true;
+        }
+
+        private Map.Entry<UUID, JoinOffer> takeJoinOffer(String hash) {
+            if (joinOffers == null) {
+                return null;
+            }
+            var selected = joinOffers.entrySet().stream().filter(entry -> entry.getValue().hash().equals(hash))
+                    .findFirst().orElse(null);
+            joinOffers.values().removeIf(offer -> offer.hash().equals(hash));
+            if (committedJoinPacks.size() == joinPackHashes.size()) {
+                joinOffers = null;
+            }
+            return selected;
+        }
+
+        private boolean hasLoadedJoinOffer(String hash) {
+            if (equivalentOffers != null) {
+                for (var offer : equivalentOffers.values()) {
+                    if (offer != null && offer.loaded() && offer.hash().equals(hash)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private UUID trackPhysicalOffer(UUID id, OfferChange mirror, boolean offerRequired, Object listener) {
@@ -675,7 +712,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                             if (equivalent != null && !equivalent.loaded()) {
                                 equivalentOffers.put(id, new EquivalentOffer(equivalent.hostId(), equivalent.hash(), true));
                                 var player = joinedPlayer;
-                                if (player != null) {
+                                if (player != null && committedJoinPacks.contains(equivalent.hash())) {
                                     afterStatus = () -> host.removeDuplicateJoinOffer(player, equivalent.hostId());
                                 }
                             }
@@ -684,20 +721,21 @@ final class PackOfferInterceptor implements AutoCloseable {
                                 // This offer settled without loading. A later push can use the ID again.
                                 equivalentOffers.remove(id);
                             }
-                            if (joinOffers != null) {
-                                joinOffers.remove(id);
-                            }
                             if (lastOffer != null && lastOffer.id().equals(id)) {
                                 lastOffer = null;
                             }
                         }
-                        if (delegatedRequired.contains(id)) {
+                        var failure = required ? requiredFailure(name) : null;
+                        if (delegatedRequired.remove(id) && failure != null) {
                             var player = joinedPlayer;
-                            forgetJoinOffer(id);
-                            switch (name) {
-                                case "DECLINED", "FAILED_DOWNLOAD", "INVALID_URL", "FAILED_RELOAD" ->
-                                    afterStatus = () -> host.onPackStatus(player, ResourcePackStatus.valueOf(name));
-                                default -> { }
+                            afterStatus = () -> host.onPackStatus(player, failure);
+                        }
+                        var waiting = joinOffers == null ? null : joinOffers.get(id);
+                        if (waiting != null && !name.equals("SUCCESSFULLY_LOADED")) {
+                            if (failure == null) {
+                                joinOffers.remove(id);
+                            } else if (waiting.failure() == null) {
+                                joinOffers.put(id, new JoinOffer(waiting.hash(), failure));
                             }
                         }
                     }
@@ -716,6 +754,13 @@ final class PackOfferInterceptor implements AutoCloseable {
             if (afterStatus != null && !closed) {
                 host.getServer().getScheduler().runTask(host, afterStatus);
             }
+        }
+
+        private ResourcePackStatus requiredFailure(String name) {
+            return switch (name) {
+                case "DECLINED", "FAILED_DOWNLOAD", "INVALID_URL", "FAILED_RELOAD" -> ResourcePackStatus.valueOf(name);
+                default -> null;
+            };
         }
 
         @Override
@@ -893,6 +938,9 @@ final class PackOfferInterceptor implements AutoCloseable {
         boolean matches(String url, String hash) {
             return this.url.equals(url) && this.hash.equals(hash);
         }
+    }
+
+    private record JoinOffer(String hash, ResourcePackStatus failure) {
     }
 
     private record EquivalentOffer(UUID hostId, String hash, boolean loaded) {

@@ -156,7 +156,8 @@ def prepare_java_offers(args, root, plugins):
     libraries = sorted((root / "libraries").rglob("*.jar"))
     compile_probe(args, root, "JavaOfferFixture", [root / "versions" / version_jar, *libraries])
     with ZipFile(plugins / "JavaOfferFixture.jar", "w") as fixture:
-        fixture.write(root / "JavaOfferFixture.class", "JavaOfferFixture.class")
+        for compiled in sorted(root.glob("JavaOfferFixture*.class")):
+            fixture.write(compiled, compiled.name)
         fixture.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\npaperweight-mappings-namespace: mojang\r\n\r\n")
         fixture.writestr("plugin.yml", """name: JavaOfferFixture
 version: '1'
@@ -452,16 +453,18 @@ def exercise_mirrors(args, root, scratch, java_classpath, java_port, http_port, 
             "on-demand mirror did not release the original offer within its budget")
 
 
-def run(args, bedrock, compression=None, mirrors=None, matching_config=False):
+def run(args, bedrock, compression=None, mirrors=None, matching_config=False, join_handoff=False):
     mode = "Paper + Geyser/Floodgate" if bedrock else "Paper only"
     if mirrors:
         mode += f" ({mirrors})"
     elif matching_config:
         mode += " (configuration pack also exported locally)"
+    elif join_handoff:
+        mode += f" (two-archive join handoff, compression threshold {compression})"
     elif compression is not None:
         mode += f" (Java offers, compression threshold {compression})"
     print(f"Running {mode}", flush=True)
-    public_url = "https://[::1]/cdn/Pack_assets~/" if compression == 1 and not mirrors else ""
+    public_url = "https://[::1]/cdn/Pack_assets~/" if compression == 1 and not mirrors and not join_handoff else ""
     if mirrors:
         origin = MirrorOrigin()
         imported = origin.data
@@ -499,6 +502,9 @@ def run(args, bedrock, compression=None, mirrors=None, matching_config=False):
                 local = imported
             if local is not None:
                 put(plugins / source / "java.zip", local)
+            if join_handoff:
+                second = java_pack("Second Java join pack")
+                put(plugins / source / "second.zip", second)
             upstream_path = "/upstream.zip"
             config_hash = hashlib.sha1(imported).hexdigest() if compression != -1 else ""
             remote_paths = []
@@ -549,7 +555,7 @@ resource-pack-sha1={config_hash}
                     java_classpath = prepare_java_offers(args, root, plugins)
                 with start_paper(args, root, scratch, output) as process:
                     try:
-                        log = await_server(process, console, bedrock, local_packs=int(local is not None))
+                        log = await_server(process, console, bedrock, local_packs=int(local is not None) + join_handoff)
                         for line in log.splitlines():
                             if any(marker in line for marker in (
                                 "This server is running Paper version", "Loading Geyser version",
@@ -575,8 +581,18 @@ resource-pack-sha1={config_hash}
                                                         imported, public_url, wait=True)
                         if compression is not None and not mirrors:
                             probe_mode = "matching-config" if matching_config else ("raw" if compression == -1 else "compressed")
+                            extra = []
+                            if join_handoff:
+                                probe_mode = "join-handoff"
+                                extra.append(check_http(http_port, "Second Java join pack",
+                                                        f"ServerPackHost:{owner}/second.zip", second))
                             run_java_probe(args, root, scratch, java_classpath, str(java_port), local_url, import_url,
-                                           probe_mode)
+                                           probe_mode, *extra)
+                            if join_handoff:
+                                log = console.read_text(encoding="utf-8", errors="replace")
+                                for player in ("JoinGap", "JoinEarly"):
+                                    require(f"{player} producer failure callback for {UUID(int=100)}" in log,
+                                            f"{player} lost the original producer's terminal callback")
                         if bedrock:
                             print("PASS Geyser registry eligibility, UUID precedence and .key", flush=True)
                             # Paperclip also unpacks Gson and Netty from the Mojang server bundle.
@@ -667,6 +683,7 @@ def main():
         if mode == "paper":
             check_http_policy(args)
         if mode == "paper" and args.java_offers:
+            run(args, False, -1, join_handoff=True)
             for compression in (1, -1):
                 run(args, False, compression)
             run(args, False, -1, matching_config=True)

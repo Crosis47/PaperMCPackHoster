@@ -2,6 +2,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.geysermc.mcprotocollib.protocol.data.game.ResourcePackStatus.*;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -31,6 +32,10 @@ public final class JavaOfferProbe implements AutoCloseable {
     private static final String ORIGIN = "https://fixture.invalid/original.zip";
     private static final UUID CONFIG = new UUID(0, 26);
     private static final UUID OPENING = new UUID(0, 100);
+    private static final UUID SECOND = new UUID(0, 101);
+    private static final String HOST_PROMPT = "Load the server resource packs?";
+    private static final Component DOWNLOAD_FAILURE = Component.text(
+            "The required server resource packs could not be downloaded. Try reconnecting.");
     private final LinkedBlockingQueue<Object> events = new LinkedBlockingQueue<>();
     private final CountDownLatch joined = new CountDownLatch(1);
     private final ClientSession session;
@@ -94,6 +99,20 @@ public final class JavaOfferProbe implements AutoCloseable {
             try (var probe = new JavaOfferProbe(args)) {
                 probe.checkMirrorOffers(args);
             }
+            return;
+        }
+        if (args[3].equals("join-handoff")) {
+            var failures = new ArrayList<String>();
+            for (var name : List.of("JoinProducers", "JoinHostFirst", "JoinGap", "JoinGapLoaded",
+                    "JoinPopAfter", "JoinReplace", "JoinEarly")) {
+                try (var probe = new JavaOfferProbe(args, name)) {
+                    probe.checkJoinHandoff(args[2], args[4], name);
+                    System.out.println("PASS " + name);
+                } catch (AssertionError error) {
+                    failures.add(name + ": " + error.getMessage());
+                }
+            }
+            equal(List.of(), failures, "controlled join handoff failures");
             return;
         }
         try (var probe = new JavaOfferProbe(args)) {
@@ -170,6 +189,110 @@ public final class JavaOfferProbe implements AutoCloseable {
             probe.reply(OPENING, SUCCESSFULLY_LOADED);
         }
         System.out.println("PASS Java pack lifecycle with " + args[3] + " encoded writes and simulated Via marker");
+    }
+
+    private void checkJoinHandoff(String configUrl, String secondUrl, String name) throws Exception {
+        checkConfigOffer(configUrl, SUCCESSFULLY_LOADED);
+        boolean hostFirst = name.equals("JoinHostFirst");
+        boolean popped = name.equals("JoinPopAfter");
+        boolean replaced = name.equals("JoinReplace");
+        boolean early = name.equals("JoinEarly");
+        boolean loaded = name.equals("JoinGapLoaded");
+        var packets = new ArrayList<Object>();
+        if (early || loaded) {
+            var first = next();
+            packets.add(first);
+            expectPush(first, OPENING, hosted, loaded ? null : true,
+                    "join owner 100");
+            reply(OPENING, ACCEPTED);
+            reply(OPENING, early ? FAILED_DOWNLOAD : SUCCESSFULLY_LOADED);
+        }
+        equal(true, joined.await(12, TimeUnit.SECONDS), "entered play");
+        for (Object event; (event = events.poll(800, TimeUnit.MILLISECONDS)) != null; ) {
+            packets.add(event);
+        }
+        // Count pushes before applying pops or replacing active entries with the same ID.
+        var pushes = packets.stream().filter(ClientboundResourcePackPushPacket.class::isInstance)
+                .map(ClientboundResourcePackPushPacket.class::cast).toList();
+        if (early) {
+            var reasons = packets.stream().filter(DisconnectedEvent.class::isInstance)
+                    .map(DisconnectedEvent.class::cast).map(DisconnectedEvent::getReason).toList();
+            equal(List.of(DOWNLOAD_FAILURE), reasons, "early required failure, wire pushes " + summarize(pushes));
+            equal(1L, pushes.stream().filter(push -> push.getUrl().equals(hosted)).count(), "early failure has no retry");
+            return;
+        }
+        equal(popped ? 3 : replaced ? 4 : 2, pushes.size(), "physical push count " + summarize(pushes)
+                + ", pops " + packets.stream().filter(ClientboundResourcePackPopPacket.class::isInstance).toList());
+        var active = new LinkedHashMap<UUID, ClientboundResourcePackPushPacket>();
+        for (var packet : packets) {
+            if (packet instanceof ClientboundResourcePackPushPacket push) {
+                active.put(push.getId(), push);
+            } else if (packet instanceof ClientboundResourcePackPopPacket pop) {
+                active.remove(pop.getId());
+            } else {
+                throw new AssertionError("Unexpected join event " + packet);
+            }
+        }
+        var firstId = hostFirst || popped || replaced ? hostId : OPENING;
+        var secondId = hostFirst ? hostedId(secondUrl) : SECOND;
+        equal(replaced ? 3 : 2, active.size(), "active pack count");
+        expectPush(active.get(firstId), firstId, hosted, loaded ? null : true,
+                firstId.equals(hostId) ? (hostFirst ? hostPrompt(pushes, firstId) : null) : "join owner 100");
+        expectPush(active.get(secondId), secondId, secondUrl, true,
+                hostFirst ? hostPrompt(pushes, secondId) : "join owner 101");
+        if (popped) {
+            equal(List.of(new ClientboundResourcePackPopPacket(OPENING)),
+                    packets.stream().filter(ClientboundResourcePackPopPacket.class::isInstance).toList(), "withdrawal on wire");
+        }
+        if (replaced) {
+            expectPush(active.get(OPENING), OPENING, ORIGIN, false, "join owner 100");
+        }
+        if (popped || replaced) {
+            return;
+        }
+        session.send(new ServerboundCustomPayloadPacket(Key.key("minecraft:register"), CHANNEL.asString().getBytes(UTF_8)));
+        if (hostFirst) {
+            equal(List.of(), request("object", "join-producers", "ok"), "host-first producers send no extra push");
+        }
+        if (!loaded) {
+            reply(firstId, ACCEPTED);
+        }
+        reply(secondId, ACCEPTED);
+        var accepted = List.of(ACCEPTED);
+        var complete = List.of(ACCEPTED, SUCCESSFULLY_LOADED);
+        checkJoinStatuses(loaded ? complete : accepted, accepted);
+        if (name.equals("JoinGap")) {
+            reply(firstId, FAILED_DOWNLOAD);
+            var disconnect = next();
+            equal(DOWNLOAD_FAILURE, disconnect instanceof DisconnectedEvent event ? event.getReason() : disconnect,
+                    "required producer selected during the handoff enforces the host policy");
+            return;
+        }
+        if (!loaded) {
+            reply(firstId, SUCCESSFULLY_LOADED);
+        }
+        reply(secondId, SUCCESSFULLY_LOADED);
+        checkJoinStatuses(complete, complete);
+        equal(null, events.poll(400, TimeUnit.MILLISECONDS), "no push/pop after producer callbacks");
+    }
+
+    private void checkJoinStatuses(List<ResourcePackStatus> first, List<ResourcePackStatus> second) throws Exception {
+        equal(List.of(), request("object", "join-statuses", "{" + OPENING + "=" + first + ", " + SECOND + "=" + second + "}"),
+                "real statuses reach both original producer callbacks");
+    }
+
+    private static List<String> summarize(List<ClientboundResourcePackPushPacket> pushes) {
+        return pushes.stream().map(push -> push.getId() + " " + (push.isRequired() ? "required" : "optional")
+                + " " + push.getHash()).toList();
+    }
+
+    private static UUID hostedId(String url) {
+        int end = url.lastIndexOf('/');
+        return UUID.fromString(url.substring(end - 36, end));
+    }
+
+    private static String hostPrompt(List<ClientboundResourcePackPushPacket> pushes, UUID id) {
+        return pushes.getLast().getId().equals(id) ? HOST_PROMPT : "-";
     }
 
     private void join(String configUrl, ResourcePackStatus configResult) throws Exception {
@@ -278,20 +401,24 @@ public final class JavaOfferProbe implements AutoCloseable {
         }
     }
 
-    private static void expectPush(Object packet, UUID id, String url, boolean required, String prompt) {
+    private static void expectPush(Object packet, UUID id, String url, Boolean required, String prompt) {
         var hash = url.equals(ORIGIN) ? "f".repeat(40) : url.substring(url.lastIndexOf('/') + 1, url.length() - 4);
         expectPush(packet, id, url, hash, required, prompt);
     }
 
-    private static void expectPush(Object packet, UUID id, String url, String hash, boolean required, String prompt) {
+    private static void expectPush(Object packet, UUID id, String url, String hash, Boolean required, String prompt) {
         if (!(packet instanceof ClientboundResourcePackPushPacket offer)) {
             throw new AssertionError("Expected push for " + id + ", got " + packet);
         }
         equal(id, offer.getId(), "offer ID");
         equal(url, offer.getUrl(), "offer URL");
         equal(hash, offer.getHash(), "offer hash");
-        equal(required, offer.isRequired(), "required flag");
-        equal(prompt.equals("-") ? null : Component.text(prompt), offer.getPrompt(), "prompt");
+        if (required != null) {
+            equal(required, offer.isRequired(), "required flag for " + id);
+        }
+        if (prompt != null) {
+            equal(prompt.equals("-") ? null : Component.text(prompt), offer.getPrompt(), "prompt");
+        }
     }
 
     private void reply(UUID id, ResourcePackStatus status) {

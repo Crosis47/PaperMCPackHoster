@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Level;
+import net.kyori.adventure.audience.Audience;
+import net.kyori.adventure.resource.ResourcePackCallback;
 import net.kyori.adventure.resource.ResourcePackInfo;
 import net.kyori.adventure.resource.ResourcePackRequest;
 import net.kyori.adventure.resource.ResourcePackStatus;
@@ -175,14 +177,14 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
                 return;
             }
             if (packOffers == null) {
-                offerPacks(player, Set.of());
+                offerPacks(player);
             } else {
-                packOffers.finishJoin(player, covered -> offerPacks(player, covered));
+                packOffers.finishJoin(player, () -> offerPacks(player));
             }
         }, 2L);
     }
 
-    private void offerPacks(Player player, Set<String> covered) {
+    private void offerPacks(Player player) {
         if (packStack.isEmpty() || !player.isOnline()) {
             return;
         }
@@ -195,7 +197,6 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
             return;
         }
         var infos = packStack.stream()
-                .filter(pack -> !covered.contains(pack.sha1()))
                 .map(pack -> ResourcePackInfo.resourcePackInfo(pack.id(),
                         downloadUrls.downloadUrl(base, pack.downloadPath()), pack.sha1()))
                 .toList();
@@ -208,11 +209,28 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
         player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
                 .packs(infos).replace(false).required(required)
                 .prompt(Component.text("Load the server resource packs?"))
-                .callback((id, status, audience) -> {
-                    if (offered.contains(id)) {
-                        onPackStatus(player, status);
-                    }
-                }).build());
+                .callback(new JoinPackCallback(player, offered)).build());
+    }
+
+    final class JoinPackCallback implements ResourcePackCallback {
+        private final Player player;
+        private final Set<UUID> offered;
+
+        JoinPackCallback(Player player, Set<UUID> offered) {
+            this.player = player;
+            this.offered = offered;
+        }
+
+        @Override
+        public void packEventReceived(UUID id, ResourcePackStatus status, Audience audience) {
+            if (offered.contains(id)) {
+                onPackStatus(player, status);
+            }
+        }
+
+        void covered(UUID id) {
+            offered.remove(id);
+        }
     }
 
     void removeDuplicateJoinOffer(Player player, UUID packId) {
