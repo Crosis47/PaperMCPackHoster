@@ -39,6 +39,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public class JavaOfferFixture extends JavaPlugin implements Listener {
@@ -49,6 +50,8 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
     private String hash;
     private String secondHash;
     private ResourcePackStatus callbackStatus;
+    private final Map<Long, List<ResourcePackStatus>> callbackHistories = new LinkedHashMap<>();
+    private final Map<UUID, List<PlayerResourcePackStatusEvent.Status>> packStatuses = new LinkedHashMap<>();
     private final Map<UUID, List<ResourcePackStatus>> joinStatuses = new LinkedHashMap<>();
 
     @Override
@@ -72,6 +75,8 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onJoin(PlayerJoinEvent event) {
+        packStatuses.clear();
+        callbackHistories.clear();
         // Join offers run before the host's scheduled send. The probe withholds a result for this push.
         if (hash != null) {
             var player = event.getPlayer();
@@ -222,6 +227,11 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
                 });
     }
 
+    @EventHandler
+    public void onPackStatus(PlayerResourcePackStatusEvent event) {
+        packStatuses.computeIfAbsent(event.getID(), id -> new ArrayList<>()).add(event.getStatus());
+    }
+
     private void request(String channel, Player player, byte[] data) {
         var command = new String(data, UTF_8).split(" ");
         var mode = command[0];
@@ -233,6 +243,14 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
         }
         if (operation.equals("status")) {
             mark(player, String.valueOf(callbackStatus));
+            return;
+        }
+        if (operation.equals("callback-history")) {
+            mark(player, callbackHistories.getOrDefault(Long.parseLong(command[2]), List.of()).toString());
+            return;
+        }
+        if (operation.equals("pack-statuses")) {
+            mark(player, packStatuses.getOrDefault(UUID.fromString(command[2]), List.of()).toString());
             return;
         }
         if (operation.equals("mirror-race")) {
@@ -273,6 +291,8 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
         var id = operation.endsWith("-id") ? UUID.fromString(command[2]) : new UUID(0, Long.parseLong(command[2]));
         if (operation.equals("callback")) {
             callbackStatus = null;
+            var history = new ArrayList<ResourcePackStatus>();
+            callbackHistories.put(id.getLeastSignificantBits(), history);
             player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
                     .packs(ResourcePackInfo.resourcePackInfo(id, URI.create(ORIGIN), hash))
                     .replace(false).callback((pack, status, audience) -> {
@@ -280,6 +300,7 @@ public class JavaOfferFixture extends JavaPlugin implements Listener {
                             throw new AssertionError("Callback lost its original ID, audience or server thread");
                         }
                         callbackStatus = status;
+                        history.add(status);
                     }).build());
             getServer().getScheduler().runTask(this, () -> mark(player, "ok"));
             return;

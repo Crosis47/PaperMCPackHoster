@@ -627,9 +627,9 @@ final class PackOfferInterceptor implements AutoCloseable {
                 if (equivalentOffers != null) {
                     equivalentOffers.replace(id, null);
                 }
-            } else if (retry == null || retry.failed) {
+            } else if (retry == null || (retry.failed && physical.pending == 0)) {
                 effectiveRequired = recordOffer(id, mirror, offerRequired, listener);
-            } else if (!retry.loaded && !effectiveRequired) {
+            } else if (!retry.failed && !retry.loaded && !effectiveRequired) {
                 effectiveRequired = retry.waitingAliases.containsValue(true) || delegatedRequired.contains(id)
                         || (required && (joinOffers != null && joinOffers.containsKey(id)
                         || ((Map<?, ?>) callbacks.get(listener)).get(id) instanceof PaperMCPackHoster.JoinPackCallback));
@@ -653,9 +653,16 @@ final class PackOfferInterceptor implements AutoCloseable {
             if (retry != null) {
                 retry.originalOwner = true;
                 retry.required = offerRequired;
-                if (retry.failed && physical.pending == 0) {
+                if (physical.pending == 0) {
+                    // This push replaces the loaded client layer. Keep its owners, but wait for
+                    // the new result before replaying success or counting it as join coverage.
+                    retry.loaded = false;
                     retry.failed = false;
                     retry.actions.clear();
+                    var equivalent = equivalentOffers == null ? null : equivalentOffers.get(id);
+                    if (equivalent != null && equivalent.loaded()) {
+                        equivalentOffers.put(id, new EquivalentOffer(equivalent.hostId(), equivalent.hash(), false));
+                    }
                 }
             } else {
                 if (physical.shared != null) {
@@ -663,15 +670,17 @@ final class PackOfferInterceptor implements AutoCloseable {
                     physical.shared = null;
                 }
                 if (!ambiguous && mirror != null && !id.equals(serverPackId) && joinPackHashes.contains(mirror.hash())) {
-                    var candidate = new SharedPack(id, mirror, offerRequired);
-                    physical.shared = candidate;
-                    sharedByHostId.compute(mirror.packId(), (packId, current) ->
-                            current == null || current.failed || id.equals(packId) ? candidate : current);
+                    physical.shared = new SharedPack(id, mirror, offerRequired);
                     if (debugOffers) {
                         trace("sends client pack " + id + " for " + mirror.hash() + " (host ID "
                                 + mirror.packId() + ", required " + offerRequired + ")");
                     }
                 }
+            }
+            var candidate = physical.shared;
+            if (candidate != null && !candidate.failed) {
+                sharedByHostId.compute(candidate.offer.packId(), (packId, current) ->
+                        current == null || current.failed || id.equals(packId) ? candidate : current);
             }
             physical.active = true;
             if (physical.pending < Integer.MAX_VALUE) {
@@ -758,6 +767,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                     boolean loaded = name.equals("SUCCESSFULLY_LOADED");
                     var physical = physicalOffers.get(id);
                     var shared = physical == null ? null : physical.shared;
+                    boolean sharedStatus = shared != null && physical.pending != 0 && !shared.failed;
                     if (terminal) {
                         repeats.complete(id, loaded);
                         if (physical != null && physical.pending > 0) {
@@ -765,15 +775,15 @@ final class PackOfferInterceptor implements AutoCloseable {
                             if (physical.pending == 0 && !physical.active) {
                                 physicalOffers.remove(id);
                             }
-                            if (physical.pending != 0 && shared != null && !shared.loaded && !shared.failed
-                                    && name.equals("DISCARDED")) {
-                                // A compatible push is still pending. Paper's callbacks are also
-                                // keyed by UUID and would be retired by this superseded reply.
+                            if (physical.pending != 0 && sharedStatus && (loaded || action == discardedAction)) {
+                                // A compatible push is still pending. A discard can be for the
+                                // superseded push, and a success cannot prove the retry loaded.
+                                // Paper's UUID-keyed callbacks must stay registered for its result.
                                 return;
                             }
                         }
                     }
-                    if (shared != null && !shared.loaded && !shared.failed) {
+                    if (sharedStatus) {
                         boolean first = shared.actions.add(action);
                         if (terminal) {
                             shared.loaded = loaded;
@@ -792,7 +802,7 @@ final class PackOfferInterceptor implements AutoCloseable {
                     if (shared != null) {
                         forwardOriginal = shared.originalOwner;
                     }
-                    if (terminal) {
+                    if (terminal && (shared == null || sharedStatus)) {
                         var equivalent = equivalentOffers == null ? null : equivalentOffers.get(id);
                         if (loaded) {
                             if (equivalent != null && !equivalent.loaded()) {

@@ -124,6 +124,15 @@ public final class JavaOfferProbe implements AutoCloseable {
             return;
         }
         try (var probe = new JavaOfferProbe(args)) {
+            probe.checkFailedHostRetry(args[2], "encoded");
+        }
+        try (var probe = new JavaOfferProbe(args)) {
+            probe.checkFailedHostRetry(args[2], "fallback-bundle");
+        }
+        try (var probe = new JavaOfferProbe(args)) {
+            probe.checkHostRetryRecovery(args[2]);
+        }
+        try (var probe = new JavaOfferProbe(args)) {
             probe.join(args[2], FAILED_DOWNLOAD);
             probe.reply(OPENING, FAILED_DOWNLOAD);
             equal(List.of(), probe.request("object", "callback 190", "ok"), "late callback shares pending host offer");
@@ -135,6 +144,9 @@ public final class JavaOfferProbe implements AutoCloseable {
             probe.reply(probe.hostId, SUCCESSFULLY_LOADED);
             equal(List.of(), probe.request("object", "status", "SUCCESSFULLY_LOADED"), "real success reaches late owner");
             probe.retryHost("encoded", true, true, "-");
+            probe.reply(probe.hostId, ACCEPTED);
+            probe.reply(probe.hostId, SUCCESSFULLY_LOADED);
+            probe.request("object", "pack-statuses " + probe.hostId, "[ACCEPTED, SUCCESSFULLY_LOADED, ACCEPTED, SUCCESSFULLY_LOADED]");
             equal(List.of(), probe.request("object", "callback 191", "ok"), "already loaded host offer is shared");
             equal(List.of(), probe.request("object", "status", "SUCCESSFULLY_LOADED"), "late owner receives prior success");
             equal(List.of(), probe.request("object", "pop 191", "ok"), "one producer can remove its share");
@@ -224,6 +236,68 @@ public final class JavaOfferProbe implements AutoCloseable {
     private void retryHost(String mode, boolean requestedRequired, boolean effectiveRequired, String prompt) throws Exception {
         expectPush(only(request(mode, "push-id " + hostId + " " + requestedRequired + " " + prompt,
                 mode.equals("encoded") ? rawMarker : "ok")), hostId, hosted, effectiveRequired, prompt);
+    }
+
+    private void checkFailedHostRetry(String configUrl, String mode) throws Exception {
+        loadHost(configUrl);
+        retryHost(mode, false, false, "optional-retry");
+        reply(hostId, ACCEPTED);
+        reply(hostId, FAILED_RELOAD);
+        request("object", "pack-statuses " + hostId, "[ACCEPTED, SUCCESSFULLY_LOADED, ACCEPTED, FAILED_RELOAD]");
+
+        var pushes = request("object", "callback 191", "ok");
+        checkCallbackHistory(191, "[]");
+        expectPush(only(pushes), id(191), hosted, false, "-");
+        reply(id(191), ACCEPTED);
+        reply(id(191), SUCCESSFULLY_LOADED);
+        checkCallbackHistory(191, "[ACCEPTED, SUCCESSFULLY_LOADED]");
+    }
+
+    private void loadHost(String configUrl) throws Exception {
+        join(configUrl, SUCCESSFULLY_LOADED);
+        reply(OPENING, SUCCESSFULLY_LOADED);
+        reply(hostId, ACCEPTED);
+        reply(hostId, SUCCESSFULLY_LOADED);
+        request("object", "pack-statuses " + hostId, "[ACCEPTED, SUCCESSFULLY_LOADED]");
+    }
+
+    private void checkCallbackHistory(int producer, String statuses) throws Exception {
+        request("object", "callback-history " + producer, statuses);
+    }
+
+    private void checkHostRetryRecovery(String configUrl) throws Exception {
+        loadHost(configUrl);
+        equal(List.of(), request("object", "callback 193", "ok"), "settled host offer is shared");
+        checkCallbackHistory(193, "[ACCEPTED, SUCCESSFULLY_LOADED]");
+
+        retryHost("encoded", false, false, "first-retry");
+        equal(List.of(), request("object", "callback 194", "ok"), "producer shares the retry in flight");
+        checkCallbackHistory(194, "[]");
+        retryHost("object", false, false, "overlapping-retry");
+        reply(hostId, ACCEPTED);
+        reply(hostId, SUCCESSFULLY_LOADED);
+        checkCallbackHistory(194, "[ACCEPTED]");
+        reply(hostId, FAILED_RELOAD);
+        checkCallbackHistory(194, "[ACCEPTED, FAILED_RELOAD]");
+
+        expectPush(only(request("object", "callback 195", "ok")), id(195), hosted, false, "-");
+        reply(id(195), SUCCESSFULLY_LOADED);
+        checkCallbackHistory(195, "[SUCCESSFULLY_LOADED]");
+        retryHost("encoded", false, false, "recovery");
+        reply(hostId, ACCEPTED);
+        reply(hostId, SUCCESSFULLY_LOADED);
+        equal(List.of(), request("object", "callback 196", "ok"), "recovered host offer is shared again");
+        checkCallbackHistory(196, "[ACCEPTED, SUCCESSFULLY_LOADED]");
+        checkCallbackHistory(193, "[ACCEPTED, SUCCESSFULLY_LOADED]");
+        checkCallbackHistory(194, "[ACCEPTED, FAILED_RELOAD]");
+
+        equal(List.of(), request("object", "pop 196", "ok"), "new alias removes only its own share");
+        equal(List.of(), request("object", "pop-id " + hostId, "ok"), "old aliases retain the recovered layer");
+        equal(List.of(), request("object", "pop 193", "ok"), "failed alias still owns a share");
+        equal(new ClientboundResourcePackPopPacket(hostId), only(request("encoded", "pop 194", rawMarker)),
+                "last surviving alias removes the recovered physical layer");
+        equal(new ClientboundResourcePackPopPacket(id(195)), only(request("object", "pop 195", "ok")),
+                "independent producer removes its own physical layer");
     }
 
     private void checkSharedReplacement(String configUrl) throws Exception {

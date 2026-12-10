@@ -200,9 +200,6 @@ public final class PaperMCPackHoster extends JavaPlugin implements Listener {
                 .map(pack -> ResourcePackInfo.resourcePackInfo(pack.id(),
                         downloadUrls.downloadUrl(base, pack.downloadPath()), pack.sha1()))
                 .toList();
-        if (infos.isEmpty()) {
-            return;
-        }
         var offered = new HashSet<UUID>();
         infos.forEach(info -> offered.add(info.id()));
         joinOffers.put(player, offered);
